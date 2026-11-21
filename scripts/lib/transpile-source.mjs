@@ -15,7 +15,7 @@ import ts from "typescript";
 
 const SRC = new URL("../../src/", import.meta.url);
 
-function toDataUrl(source, filename) {
+function transpile(source, filename) {
   const { outputText } = ts.transpileModule(source, {
     fileName: filename,
     compilerOptions: {
@@ -23,7 +23,11 @@ function toDataUrl(source, filename) {
       module: ts.ModuleKind.ESNext,
     },
   });
-  return `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`;
+  return outputText;
+}
+
+function toDataUrl(javascript) {
+  return `data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`;
 }
 
 /** Minimal stand-in for `next/server`, enough for src/lib/doh.ts and src/proxy.ts. */
@@ -52,22 +56,37 @@ export class NextResponse {
 }
 `;
 
-const nextServerUrl = toDataUrl(NEXT_SERVER_STUB, "next-server-stub.ts");
+const nextServerUrl = toDataUrl(transpile(NEXT_SERVER_STUB, "next-server-stub.ts"));
 process.env.DOH_PROXY_VERSION = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")).version;
 
 let generation = 0;
 
+// Transpiled JavaScript per src/ file, shared by every graph. Transpiling is the
+// expensive step; the import rewriting below depends on the graph and is cheap.
+// ESNext output keeps the import specifiers as written, so `from "@/lib/x"` and
+// `from "next/server"` can still be rewritten afterwards.
+const transpiledFiles = new Map();
+
+async function transpiledFile(path) {
+  let javascript = transpiledFiles.get(path);
+  if (javascript === undefined) {
+    javascript = transpile(await readFile(new URL(path, SRC), "utf8"), path);
+    transpiledFiles.set(path, javascript);
+  }
+  return javascript;
+}
+
 /** Builds the data URL for a src/ file, resolving its imports first. */
 async function moduleUrl(path, cache, tag) {
   if (cache.has(path)) return cache.get(path);
-  let source = await readFile(new URL(path, SRC), "utf8");
+  let javascript = await transpiledFile(path);
   const replacements = new Map([["next/server", nextServerUrl]]);
-  for (const [, name] of source.matchAll(/from "@\/lib\/([\w-]+)"/g)) {
+  for (const [, name] of javascript.matchAll(/from "@\/lib\/([\w-]+)"/g)) {
     replacements.set(`@/lib/${name}`, await moduleUrl(`lib/${name}.ts`, cache, tag));
   }
-  for (const [from, to] of replacements) source = source.replaceAll(`from "${from}"`, `from "${to}"`);
+  for (const [from, to] of replacements) javascript = javascript.replaceAll(`from "${from}"`, `from "${to}"`);
   // The tag gives fresh graphs distinct URLs, so Node evaluates them anew.
-  const url = toDataUrl(`${source}\n// instance ${tag}\n`, path);
+  const url = toDataUrl(`${javascript}\n// instance ${tag}\n`);
   cache.set(path, url);
   return url;
 }
