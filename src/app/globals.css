@@ -325,13 +325,8 @@ pre {
   background-color: #18181b;
 }
 
-.border,
-.border-zinc-200,
-.border-zinc-300 {
-  border-style: solid;
-}
-
 .border {
+  border-style: solid;
   border-width: 1px;
 }
 

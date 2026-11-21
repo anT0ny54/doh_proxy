@@ -84,7 +84,12 @@ export default function Home() {
         </section>
 
         <footer className="mt-12 pb-4 text-center text-sm text-zinc-400">
-          <p>© {COPYRIGHT_YEAR} <a href={REPOSITORY_URL} target="_blank" rel="noopener noreferrer" className="underline decoration-zinc-300 underline-offset-4 hover:text-zinc-700">FreeDNS / DoH Proxy</a> · Open source under AGPL-3.0</p>
+          <p>
+            © {COPYRIGHT_YEAR} FreeDNS / DoH Proxy · Open source under AGPL-3.0 ·{' '}
+            <a href={REPOSITORY_URL} target="_blank" rel="noopener noreferrer" className="underline decoration-zinc-300 underline-offset-4 hover:text-zinc-700">
+              Source code
+            </a>
+          </p>
         </footer>
       </div>
     </main>
