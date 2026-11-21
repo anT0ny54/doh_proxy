@@ -40,8 +40,9 @@ const nextConfig: NextConfig = {
     // 4097 bytes and is still answered 413. Checked by scripts/test-config.mjs.
     proxyClientMaxBodySize: 4_097,
   },
-  // The app never uses next/image. Disabling the optimizer removes the
-  // image-optimization endpoint (and its sharp attack surface) entirely.
+  // The app uses plain <img> elements, not next/image. The optimizer API is
+  // explicitly blocked in src/proxy.ts; keep any future Image component on
+  // direct source URLs rather than the optimizer.
   images: { unoptimized: true },
   async headers() {
     return [
