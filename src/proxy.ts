@@ -8,10 +8,12 @@
  *   forwarding header (CLIENT_IP_HEADERS / TRUSTED_PROXY_HOPS; platform default
  *   otherwise), falling back to the socket address. When the socket address
  *   is known, the header is honored only if the TCP peer matches
- *   TRUSTED_PROXIES (default: loopback and private ranges).
+ *   TRUSTED_PROXIES (default: loopback and private ranges). When it is not
+ *   known, the header is honored only on managed platforms; a self-hosted
+ *   build without the preload ignores it.
  * - TRUST_PROXY_HEADERS=0: forwarding headers are ignored and the TCP socket
  *   address recorded by `server/socket-ip-preload.cjs` is used (the Docker
- *   image and `npm start` load it).
+ *   image, `npm start` and `npm run dev` load it).
  *
  * Only when no address is available at all (no socket address, because the
  * preload is not loaded, and no usable trusted header, or trust disabled) is
@@ -47,6 +49,13 @@ function tooManyRequests(retryAfterSeconds: number): NextResponse {
 }
 
 export default function proxy(request: NextRequest) {
+  // This app does not use next/image. Block the framework's optimizer API as
+  // well, so callers cannot invoke image processing by requesting the route
+  // directly instead of going through an Image component.
+  if (request.nextUrl.pathname === "/_next/image") {
+    return new NextResponse(null, { status: 404 });
+  }
+
   // OPTIONS (CORS preflight) and HEAD (health checks) are answered with a 204
   // before any upstream work, so they are not rate limited: browsers cannot
   // read a non-2xx preflight answer, and a monitor sharing a NAT/edge address
@@ -74,5 +83,5 @@ export default function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/api/doh/:path*"],
+  matcher: ["/api/doh/:path*", "/_next/image"],
 };
