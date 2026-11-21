@@ -47,11 +47,18 @@ export interface ClientIpConfig {
   readonly clientIpHeaders: readonly string[];
   readonly trustedProxyHops: number;
   /**
-   * TCP peers whose forwarding headers are honored (only checked when the
-   * socket-IP preload is loaded). Entries: IPs, CIDRs, `loopback`, `private`,
-   * `linklocal`, `*` (any peer) or `none`.
+   * TCP peers whose forwarding headers are honored. Checked whenever the
+   * socket address is known (socket-IP preload loaded). Entries: IPs, CIDRs,
+   * `loopback`, `private`, `linklocal`, `*` (any peer) or `none`.
    */
   readonly trustedProxies: readonly string[];
+  /**
+   * Build platform. When the socket address is unknown, self-hosted builds
+   * ignore forwarding headers (they could be forged); managed platforms trust
+   * the header their edge sets. Optional so that partial configs keep the
+   * managed-platform behavior.
+   */
+  readonly platform?: Platform;
 }
 
 export interface ProxyConfig extends ClientIpConfig {
@@ -70,19 +77,20 @@ export function parseTrust(value: string | undefined): boolean {
   return normalized === "" || TRUTHY_VALUES.has(normalized);
 }
 
+// The regex guarantees a non-negative integer. A value too long for a finite
+// Number parses to Infinity, which the clamps below turn into the bound, as
+// documented, rather than into the default.
 function parsePositiveInteger(value: string | undefined, fallback: number, max = Number.MAX_SAFE_INTEGER): number {
   const raw = value?.trim();
   if (!raw || !/^\d+$/.test(raw)) return fallback;
   const parsed = Number(raw);
-  return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, max) : fallback;
+  return parsed > 0 ? Math.min(parsed, max) : fallback;
 }
 
 function parseRotationSeconds(value: string | undefined): number {
   const raw = value?.trim();
   if (!raw || !/^\d+$/.test(raw)) return DEFAULT_HAGEZI_ROTATION_SECONDS;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return DEFAULT_HAGEZI_ROTATION_SECONDS;
-  return Math.min(Math.max(parsed, MIN_HAGEZI_ROTATION_SECONDS), MAX_HAGEZI_ROTATION_SECONDS);
+  return Math.min(Math.max(Number(raw), MIN_HAGEZI_ROTATION_SECONDS), MAX_HAGEZI_ROTATION_SECONDS);
 }
 
 /** `time` and `request` select those modes; anything else is the `client` default. */

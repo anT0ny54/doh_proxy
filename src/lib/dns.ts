@@ -47,11 +47,11 @@ const RDATA_LAYOUTS: ReadonlyMap<number, RdataLayout> = new Map([
   [9, SINGLE_NAME], // MR
   [12, SINGLE_NAME], // PTR
   [14, TWO_NAMES], // MINFO
-  [23, { fields: [CHARACTER_STRING] }], // NSAP-PTR: historical RDATA is one character-string (RFC 1348)
   [15, PREFERENCE_NAME], // MX
   [17, TWO_NAMES], // RP
   [18, PREFERENCE_NAME], // AFSDB
   [21, PREFERENCE_NAME], // RT
+  [23, { fields: [CHARACTER_STRING] }], // NSAP-PTR: historical RDATA is one character-string (RFC 1348)
   [24, { fields: [18, NAME], opaqueTail: true }], // SIG: fixed fields, signer name, signature
   [26, { fields: [2, NAME, NAME] }], // PX
   [33, { fields: [6, NAME] }], // SRV: priority, weight, port, target
@@ -538,8 +538,9 @@ function compressionSuffixLengths(length: number): Uint8Array {
 }
 
 function validateStructure(message: Uint8Array, expectedResponse: boolean): QuestionRange | null {
-  // Responses are size-capped while they are read (see readResponseBody in
-  // doh.ts); parseQuery is the only gate for the query cap.
+  // Queries are capped here (parseQuery is the only caller that passes
+  // expectedResponse=false). Responses are size-capped while they are read
+  // instead (see readResponseBody in doh.ts).
   if (!expectedResponse && message.byteLength > MAX_DNS_MESSAGE_SIZE) return null;
 
   const counts = readCounts(message);

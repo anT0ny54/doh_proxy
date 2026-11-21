@@ -33,7 +33,7 @@ const MIN_TIMEOUT_MS = 250;
 // and would only be recorded as a bogus upstream failure, e.g. when a slow
 // client consumed most of the request deadline while sending its POST body.
 const MIN_ATTEMPT_TIMEOUT_MS = 100;
-const BASE64URL = /^[A-Za-z0-9_-]+={0,2}$/;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const RETRYABLE_UPSTREAM_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 // Statuses that describe the *request* (malformed, too large, unsupported
 // media type), not the upstream: every other upstream would answer the same,
@@ -199,13 +199,10 @@ function recordFailure(endpoint: string, probeToken = 0): void {
   if (cb.failures < CIRCUIT_BREAKER_THRESHOLD && now - cb.lastFailureTime > CIRCUIT_BREAKER_FAILURE_WINDOW_MS) {
     cb.failures = 0;
   }
-  cb.failures += 1;
+  cb.failures = Math.min(CIRCUIT_BREAKER_THRESHOLD, cb.failures + 1);
   cb.lastFailureTime = now;
   // Only the attempt that reserved a half-open probe may release it.
-  if (probeToken !== 0 && cb.probeToken === probeToken) {
-    cb.probeToken = 0;
-    cb.probeStartedAt = 0;
-  }
+  releaseProbe(endpoint, probeToken);
 }
 
 function recordSuccess(endpoint: string, probeToken = 0): void {
@@ -244,10 +241,6 @@ function normalizeUpstream(upstream: UpstreamInput): NormalizedDoHUpstream {
   }
   return normalized;
 }
-
-const NORMALIZED_PROVIDER_UPSTREAMS = new Map(
-  DOH_PROVIDERS.map((provider) => [provider.id, normalizeUpstream(provider)]),
-);
 
 const NORMALIZED_HAGEZI_UPSTREAMS = HAGEZI_UPSTREAMS.map(normalizeUpstream);
 
@@ -366,31 +359,33 @@ interface ValidatedQuery {
   readonly parsed: ParsedQuery;
 }
 
+const BASE64URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 /**
- * Strips optional trailing `=` padding (RFC 8484 omits it, but clients send
- * it). BASE64URL already allows at most two.
+ * True when the unused pad bits of the final character are zero. Equivalent to
+ * re-encoding the decoded bytes and comparing, without allocating: a remainder
+ * of 2 leaves 4 unused bits in the last character, a remainder of 3 leaves 2.
  */
-function stripPadding(value: string): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === 0x3d) end -= 1;
-  return value.slice(0, end);
+function hasCanonicalTail(value: string): boolean {
+  const remainder = value.length % 4;
+  if (remainder === 0) return true;
+  const last = BASE64URL_ALPHABET.indexOf(value[value.length - 1]);
+  return remainder === 2 ? (last & 0x0f) === 0 : (last & 0x03) === 0;
 }
 
 /**
- * Decodes the `dns` parameter; returns the canonical unpadded form with it.
- * The length check bounds the work up front; parseQuery() is the single gate
- * for the decoded 4 KiB query cap.
+ * Decodes the RFC 8484 `dns` parameter. DoH requires unpadded base64url, and
+ * non-zero unused pad bits are rejected so each DNS message has one accepted
+ * URL representation. The length check bounds work up front, and parseQuery()
+ * enforces the decoded 4 KiB query cap.
  */
-function decodeBase64Url(value: string): { readonly unpadded: string; readonly query: ValidatedQuery } | null {
-  if (!value || value.length > MAX_ENCODED_QUERY_LENGTH + 2 || !BASE64URL.test(value)) return null;
-  const unpadded = stripPadding(value);
-  const padding = value.length - unpadded.length;
-  const requiredPadding = (4 - (unpadded.length % 4)) % 4;
-  if (unpadded.length % 4 === 1 || (padding > 0 && padding !== requiredPadding)) return null;
+function decodeBase64Url(value: string): { readonly encoded: string; readonly query: ValidatedQuery } | null {
+  if (!value || value.length > MAX_ENCODED_QUERY_LENGTH || !BASE64URL.test(value) || value.length % 4 === 1) return null;
+  if (!hasCanonicalTail(value)) return null;
 
-  const body = Buffer.from(unpadded, "base64url");
+  const body = Buffer.from(value, "base64url");
   const parsed = parseQuery(body);
-  return parsed === null ? null : { unpadded, query: { body, parsed } };
+  return parsed === null ? null : { encoded: value, query: { body, parsed } };
 }
 
 interface QueryUrl {
@@ -408,8 +403,8 @@ function validateGet(url: QueryUrl): { readonly dnsParam: string; readonly query
   const decoded = decodeBase64Url(dnsValues[0]);
   if (decoded === null) return textResponse("Invalid DNS message", 400);
 
-  // Forward the canonical unpadded form to the upstream.
-  return { dnsParam: decoded.unpadded, query: decoded.query };
+  // Forward the same canonical unpadded form to the upstream.
+  return { dnsParam: decoded.encoded, query: decoded.query };
 }
 
 /** Lower-cased media type of a Content-Type value, without parameters. */
@@ -668,6 +663,14 @@ function relayedMaxAge(cacheControl: string | null, age: string | null): number 
   if (!cacheControl) return 0;
   const maxAgeValue = parseCacheControlMaxAge(cacheControl);
   if (maxAgeValue === null) return 0;
+  // Fast path: values up to 15 digits are exact as Numbers, so the common case
+  // skips BigInt. Longer values take the exact BigInt path below.
+  if (maxAgeValue.length <= 15 && (age === null || age.trim().length <= 15)) {
+    const ageValue = age === null ? "0" : age.trim();
+    if (!/^\d+$/.test(ageValue)) return 0;
+    const remaining = Number(maxAgeValue) - Number(ageValue);
+    return remaining <= 0 ? 0 : Math.min(remaining, Number(MAX_RELAYED_MAX_AGE_SECONDS));
+  }
   // Both directives use decimal delta-seconds with no digit-count limit.
   // BigInt preserves the exact difference even when both values exceed
   // Number.MAX_SAFE_INTEGER; only the small, capped result becomes a Number.
@@ -675,8 +678,7 @@ function relayedMaxAge(cacheControl: string | null, age: string | null): number 
   // answer is not cached at all rather than relayed with its full max-age.
   const maxAge = BigInt(maxAgeValue);
   const maxAgeLimit = MAX_RELAYED_MAX_AGE_SECONDS;
-  if (age === null) return Number(maxAge > maxAgeLimit ? maxAgeLimit : maxAge);
-  const ageValue = age.trim();
+  const ageValue = age === null ? "0" : age.trim();
   if (!/^\d+$/.test(ageValue)) return 0;
   const remaining = maxAge - BigInt(ageValue);
   if (remaining <= 0n) return 0;
@@ -729,25 +731,36 @@ async function proxyRequestInternal(
   // over to (failover); a single fixed upstream is always tried.
   const failover = options.failover !== false;
   const configured = typeof options.upstreams === "function" ? options.upstreams(clientKey) : options.upstreams;
-  // Provider routes try exactly one upstream, so only that one is normalized.
-  let upstreams = (failover ? configured : configured.slice(0, 1)).map(normalizeUpstream);
+  // Skip upstreams whose breaker is open, in the same pass that normalizes
+  // them. When *all* of them are open, keep probing (a probe is what lets a
+  // recovered upstream close its breaker, and a dead-looking upstream may still
+  // answer), but each upstream is probed by at most one request at a time
+  // instead of by every concurrent request. Provider routes try exactly one
+  // upstream, so only that one is normalized.
+  let upstreams: readonly NormalizedDoHUpstream[];
+  let probeAll = false;
+  if (failover) {
+    const selected: NormalizedDoHUpstream[] = [];
+    for (const candidate of configured) {
+      const upstream = normalizeUpstream(candidate);
+      if (!isCircuitBreakerOpen(upstream.endpoint)) selected.push(upstream);
+    }
+    probeAll = selected.length === 0;
+    if (probeAll) {
+      // Every upstream is open: fall back to the full list. Normalized entries
+      // are already cached, so this is a second pass over the same objects.
+      for (const candidate of configured) selected.push(normalizeUpstream(candidate));
+    }
+    upstreams = selected;
+  } else {
+    upstreams = configured.slice(0, 1).map(normalizeUpstream);
+  }
 
   // Copy the POST body into a fresh ArrayBuffer once per request, and
   // pre-encode the GET dns parameter once, instead of per attempt.
   const postBody = request.method === "POST" ? toArrayBuffer(query.body) : undefined;
   // dnsParam matched BASE64URL ([A-Za-z0-9_-]), so it needs no URL encoding.
   const dnsSearch = dnsParam === undefined ? undefined : `dns=${dnsParam}`;
-
-  // Skip upstreams whose breaker is open. When *all* of them are open, keep
-  // probing (a probe is what lets a recovered upstream close its breaker, and
-  // a dead-looking upstream may still answer), but each upstream is probed by
-  // at most one request at a time instead of by every concurrent request.
-  let probeAll = false;
-  if (failover) {
-    const healthy = upstreams.filter((upstream) => !isCircuitBreakerOpen(upstream.endpoint));
-    probeAll = healthy.length === 0;
-    if (!probeAll) upstreams = healthy;
-  }
 
   // Last definite upstream rejection (non-200 status) seen across attempts. A
   // later timeout or invalid body does not erase it; it is relayed only if no
@@ -850,13 +863,19 @@ async function proxyRequestInternal(
   return textResponse("DNS upstream unavailable", 502);
 }
 
+// Fixed provider routes are a single upstream without failover, so their
+// options are immutable: built once here instead of on every request.
+const PROVIDER_OPTIONS = new Map<string, DoHOptions>(
+  DOH_PROVIDERS.map((provider) => [provider.id, { upstreams: [normalizeUpstream(provider)], failover: false }]),
+);
+
 export async function handleDoH(request: NextRequest, providerId: string): Promise<NextResponse> {
-  const upstream = NORMALIZED_PROVIDER_UPSTREAMS.get(providerId);
+  const options = PROVIDER_OPTIONS.get(providerId);
   // Defensive only: the router already answers 404 for unknown ids
   // (generateStaticParams + dynamicParams = false), so this never runs there.
-  if (!upstream) return textResponse("Not Found", 404);
+  if (!options) return textResponse("Not Found", 404);
 
-  return proxyRequest(request, { upstreams: [upstream], failover: false });
+  return proxyRequest(request, options);
 }
 
 export async function handleHageziDoH(request: NextRequest): Promise<NextResponse> {

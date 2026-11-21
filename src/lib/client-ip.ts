@@ -210,6 +210,9 @@ function socketPeer(headers: Headers): CanonicalIp | undefined {
  *   the socket address is known (preload loaded), the headers are honored
  *   only if that TCP peer matches TRUSTED_PROXIES; otherwise the peer itself
  *   is the client. If no header yields an address, the socket address is used.
+ *   When the socket address is NOT known, the headers are honored only on
+ *   managed platforms (their edge sets them); a self-hosted build without the
+ *   preload ignores them, since any client could forge them.
  * - TRUST_PROXY_HEADERS disabled: forwarding headers are ignored and only the
  *   socket address is used.
  *
@@ -217,7 +220,11 @@ function socketPeer(headers: Headers): CanonicalIp | undefined {
  */
 export function getClientIp(headers: Headers, config: ClientIpConfig = CONFIG): string | undefined {
   const peer = socketPeer(headers);
-  if (config.trustProxyHeaders && (peer === undefined || isTrustedProxy(peer, config))) {
+  if (!config.trustProxyHeaders) return peer === undefined ? undefined : keyOf(peer);
+
+  const headersTrusted =
+    peer === undefined ? config.platform !== "self-hosted" : isTrustedProxy(peer, config);
+  if (headersTrusted) {
     for (const name of config.clientIpHeaders) {
       const value = headers.get(name);
       if (!value) continue;
