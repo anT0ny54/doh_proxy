@@ -16,12 +16,36 @@ async function loadProxy(trust) {
   return (await importSource("proxy.ts", { fresh: true })).default;
 }
 
-function request(headers, method = "GET") {
-  return { method, headers: new Headers(headers) };
+function request(headers, method = "GET", pathname = "/api/doh/dns-query") {
+  const all = new Headers(headers);
+  // With the preload loaded every real request carries a socket address. Give
+  // requests that do not name one a private (trusted) peer, so they behave as
+  // they do in production; a request without the header is tested explicitly.
+  if (globalThis.__dohSocketIpPreload === true && !all.has(SOCKET_HEADER)) all.set(SOCKET_HEADER, "10.0.0.1");
+  return {
+    method,
+    headers: all,
+    nextUrl: new URL(pathname, "https://proxy.test"),
+  };
 }
 
 // Simulate server/socket-ip-preload.cjs being loaded in this process.
 globalThis.__dohSocketIpPreload = true;
+
+
+test("the unused Next.js image optimizer endpoint is blocked", async () => {
+  const loaded = await importSource("proxy.ts", { fresh: true });
+  assert.ok(loaded.config.matcher.includes("/_next/image"), "the optimizer path must enter the proxy");
+
+  for (const method of ["GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE"]) {
+    const response = loaded.default(request(
+      { "x-forwarded-for": "203.0.113.100" },
+      method,
+      "/_next/image?url=%2Ficon.svg&w=64&q=75",
+    ));
+    assert.equal(response.status, 404, `${method} must not reach Next.js image processing`);
+  }
+});
 
 test("TRUST_PROXY_HEADERS=1: 100/min per X-Forwarded-For client; the key is handed to the route", async () => {
   const proxy = await loadProxy("1");
@@ -122,14 +146,26 @@ test("the limiter runs on a monotonic clock: a wall-clock step neither resets no
 // forwards the original headers unchanged.
 const seenByRoute = (response, original) => (response.requestHeaders ?? original.headers).get(KEY_HEADER);
 
-test("an injected client key is removed on every method, including OPTIONS and HEAD", async () => {
+test("an injected client key is replaced or removed on every method", async () => {
   const proxy = await loadProxy("1");
+
+  // Ordinary methods get the trusted, normalized identity instead of the
+  // caller-supplied value.
+  for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+    const req = request({ [KEY_HEADER]: "forged", "x-forwarded-for": "203.0.113.60" }, method);
+    const response = proxy(req);
+    assert.equal(response.status, 200, method);
+    assert.equal(seenByRoute(response, req), "203.0.113.60", `${method}: the forged key must be overwritten`);
+  }
+
+  // OPTIONS/HEAD bypass rate limiting and never pass a client key to the route.
   for (const method of ["OPTIONS", "HEAD"]) {
     const req = request({ [KEY_HEADER]: "forged", "x-forwarded-for": "203.0.113.60" }, method);
     const response = proxy(req);
     assert.equal(response.status, 200, method);
-    assert.equal(seenByRoute(response, req), null, `${method}: the forged key must not reach the route`);
+    assert.equal(seenByRoute(response, req), null, `${method}: the forged key must be removed`);
   }
+
   // Nothing to strip: the request passes through untouched.
   const clean = request({ "x-forwarded-for": "203.0.113.60" }, "OPTIONS");
   assert.equal(proxy(clean).requestHeaders, undefined);

@@ -101,6 +101,17 @@ test("numeric settings are validated and clamped", () => {
   assert.deepEqual(load({ TRUSTED_PROXIES: " " }).trustedProxies, ["loopback", "private"]);
 });
 
+test("decimal-digit values of any length are clamped to their bounds, not discarded", () => {
+  // Longer than a finite Number: parses to Infinity and must still clamp.
+  const huge = "9".repeat(400);
+  assert.equal(config.loadConfig({ RATE_LIMIT_PER_MINUTE: huge }).rateLimitPerMinute, Number.MAX_SAFE_INTEGER);
+  assert.equal(config.loadConfig({ TRUSTED_PROXY_HOPS: huge }).trustedProxyHops, 16);
+  assert.equal(config.loadConfig({ HAGEZI_ROTATION_SECONDS: huge }).hageziRotationSeconds, 86_400);
+  assert.equal(config.loadConfig({ HAGEZI_ROTATION_SECONDS: `0${huge}` }).hageziRotationSeconds, 86_400, "leading zeros do not change the value");
+  // Zero stays invalid however many digits it is written with.
+  assert.equal(config.loadConfig({ RATE_LIMIT_PER_MINUTE: "0".repeat(400) }).rateLimitPerMinute, 100);
+});
+
 test("HAGEZI_UPSTREAM_ENDPOINTS keeps only valid http(s) entries", () => {
   const loaded = config.loadConfig({
     HAGEZI_UPSTREAM_ENDPOINTS: " https://one.test/dns-query , not a url,, ftp://three.test/dns-query, http://two.test:8443/q ",
@@ -157,6 +168,60 @@ test("getClientIp: the socket address is used when trust is off, and as the trus
     assert.equal(clientIp.getClientIp(headers, off), "10.0.0.5");
     assert.equal(clientIp.getClientIp(headers, DEFAULT_IDENTITY), "2.2.2.2", "private peer = trusted proxy");
     assert.equal(clientIp.getClientIp(new Headers({ "x-doh-socket-ip": "10.0.0.6" }), DEFAULT_IDENTITY), "10.0.0.6");
+  } finally {
+    delete globalThis.__dohSocketIpPreload;
+  }
+});
+
+test("getClientIp: disabled forwarding trust takes a socket-only path", () => {
+  globalThis.__dohSocketIpPreload = true;
+  try {
+    const trustOff = { ...DEFAULT_IDENTITY, trustProxyHeaders: false };
+    Object.defineProperties(trustOff, {
+      trustedProxies: { get() { throw new Error("trusted-proxy matcher must not be read when forwarding trust is disabled"); } },
+      clientIpHeaders: { get() { throw new Error("forwarding headers must not be selected when forwarding trust is disabled"); } },
+    });
+    const socketOnlyHeaders = {
+      get(name) {
+        assert.equal(name, config.SOCKET_IP_HEADER, "only the preload-supplied socket peer may be read");
+        return "::ffff:10.0.0.5";
+      },
+    };
+    assert.equal(clientIp.getClientIp(socketOnlyHeaders, trustOff), "10.0.0.5");
+  } finally {
+    delete globalThis.__dohSocketIpPreload;
+  }
+});
+
+test("without a known socket address, self-hosted builds ignore forwarding headers (they could be forged)", () => {
+  const headers = () => new Headers({ "x-forwarded-for": "6.6.6.6, 2.2.2.2" });
+  const selfHosted = { ...DEFAULT_IDENTITY, platform: "self-hosted" };
+  // No preload (no socket header): the header cannot be attributed to a trusted peer.
+  assert.equal(clientIp.getClientIp(headers(), selfHosted), undefined, "self-hosted without preload: no identity from the header");
+  // Rotating the header must not mint identities.
+  const minted = new Set(["1.1.1.1", "2.2.2.2", "3.3.3.3"].map((ip) =>
+    clientIp.getClientIp(new Headers({ "x-forwarded-for": ip }), selfHosted)));
+  assert.deepEqual([...minted], [undefined]);
+  // Managed platforms set the header themselves, so they keep trusting it.
+  for (const platform of ["vercel", "netlify"]) {
+    assert.equal(clientIp.getClientIp(headers(), { ...DEFAULT_IDENTITY, platform }), "2.2.2.2", platform);
+  }
+  // Trust disabled stays unaffected: no identity without a socket address.
+  assert.equal(clientIp.getClientIp(headers(), { ...selfHosted, trustProxyHeaders: false }), undefined);
+});
+
+test("self-hosted with the preload: a header-less socket address is never a trusted proxy", () => {
+  globalThis.__dohSocketIpPreload = true;
+  try {
+    const selfHosted = { ...DEFAULT_IDENTITY, platform: "self-hosted" };
+    // Preload loaded but Node reported no remote address (for example a Unix
+    // socket): the header is still unattributable, so it is ignored.
+    assert.equal(clientIp.getClientIp(new Headers({ "x-forwarded-for": "2.2.2.2" }), selfHosted), undefined);
+    // A known loopback peer is still a trusted proxy, so its header is honored.
+    assert.equal(
+      clientIp.getClientIp(new Headers({ "x-forwarded-for": "2.2.2.2", "x-doh-socket-ip": "127.0.0.1" }), selfHosted),
+      "2.2.2.2",
+    );
   } finally {
     delete globalThis.__dohSocketIpPreload;
   }
@@ -387,17 +452,42 @@ test("the preload preserves createServer overloads and event signatures while ti
       { requestTimeout: undefined, headersTimeout: undefined, connectionsCheckingInterval: undefined },
       () => {},
     );
+    const shortRequest = http.createServer({ requestTimeout: 100 }, () => {});
+    const shortHeaders = http.createServer({ headersTimeout: 200 }, () => {});
+    const explicitInterval = http.createServer(
+      { requestTimeout: 100, connectionsCheckingInterval: 2000 },
+      () => {},
+    );
     let nullRejected = null;
     try {
       http.createServer({ requestTimeout: null }, () => {});
     } catch (error) {
       nullRejected = error.code;
     }
+    const invalidOptions = [false, true, 0, 1, "abc", []].map((options) => {
+      try {
+        http.createServer(options, () => {});
+        return "accepted";
+      } catch (error) {
+        return error.code;
+      }
+    });
+    let conflictingTimeouts = null;
+    try {
+      http.createServer({ requestTimeout: 1234, headersTimeout: 2000 }, () => {});
+    } catch (error) {
+      conflictingTimeouts = error.code;
+    }
     const report = {
       a: [a.requestTimeout, a.headersTimeout],
       b: [b.requestTimeout, b.headersTimeout],
       c: [c.requestTimeout, c.headersTimeout, c.connectionsCheckingInterval],
+      shortRequest: [shortRequest.requestTimeout, shortRequest.headersTimeout, shortRequest.connectionsCheckingInterval],
+      shortHeaders: [shortHeaders.requestTimeout, shortHeaders.headersTimeout, shortHeaders.connectionsCheckingInterval],
+      explicitInterval: [explicitInterval.requestTimeout, explicitInterval.connectionsCheckingInterval],
       nullRejected,
+      invalidOptions,
+      conflictingTimeouts,
       preload: globalThis.__dohSocketIpPreload,
       listeningArgs: null,
       closeArgs: null,
@@ -427,12 +517,17 @@ test("the preload preserves createServer overloads and event signatures while ti
     a: [10_000, 5_000],
     b: [1234, 1234],
     c: [10_000, 5_000, 1_000],
+    shortRequest: [100, 100, 100],
+    shortHeaders: [10_000, 200, 200],
+    explicitInterval: [100, 2_000],
     nullRejected: "ERR_INVALID_ARG_TYPE",
+    invalidOptions: Array(6).fill("ERR_INVALID_ARG_TYPE"),
+    conflictingTimeouts: "ERR_OUT_OF_RANGE",
     preload: true,
     listeningArgs: 0,
     closeArgs: 0,
     body: "ok",
-  }, "timeouts are clamped, null is rejected by Node, and listener overloads and event argument lists stay intact");
+  }, "default timeouts and the default check interval respect short deadlines while explicit intervals and Node's native validation are preserved");
 });
 
 test("X-Forwarded-For hop selection walks from the right and keeps empty fields as positions", () => {

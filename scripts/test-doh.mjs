@@ -436,6 +436,22 @@ try {
     assert.equal(calls, 4);
   });
 
+  await test("Circuit breaker failure counter saturates at its threshold", async () => {
+    const endpoint = "https://saturating-breaker.test/dns-query";
+    globalThis.fetch = async () => new Response(null, { status: 503 });
+    const options = { upstreams: [{ endpoint }], timeoutMs: 100, failover: true };
+
+    for (let i = 0; i < 12; i += 1) {
+      const response = await doh.proxyRequest(getRequest(), options);
+      assert.equal(response.status, 502);
+      assert.equal(
+        globalThis.__dohProxyState.circuitBreakers.get(endpoint)?.failures,
+        Math.min(i + 1, 3),
+        "the counter must stop increasing once the three-failure threshold is reached",
+      );
+    }
+  });
+
   await test("Lazy upstream resolver is not invoked for HEAD/OPTIONS or invalid queries", async () => {
     let resolved = 0;
     const options = { upstreams: () => { resolved += 1; return [{ endpoint: "https://lazy.test/dns-query" }]; } };
@@ -801,21 +817,7 @@ try {
     }
   });
 
-  await test("DoH GET tolerates padded base64url dns parameter", async () => {
-    globalThis.fetch = async () =>
-      dnsAnswer();
-
-    const base64url = Buffer.from(validQuery()).toString("base64url");
-    const padding = "=".repeat((4 - (base64url.length % 4)) % 4);
-    const response = await doh.proxyRequest(
-      new Request(`https://proxy.test/api/doh/dns-query?dns=${base64url}${padding}`, { method: "GET" }),
-      { upstreams: [{ endpoint: "https://upstream.test/dns-query" }], timeoutMs: 100, failover: false },
-    );
-
-    assert.equal(response.status, 200);
-  });
-
-  await test("DoH GET rejects incorrectly padded base64url before fetching", async () => {
+  await test("DoH GET rejects RFC 8484-forbidden base64url padding before fetching", async () => {
     let fetches = 0;
     globalThis.fetch = async () => {
       fetches += 1;
@@ -823,9 +825,33 @@ try {
     };
 
     const base64url = Buffer.from(validQuery()).toString("base64url");
-    const padding = "=".repeat((4 - (base64url.length % 4)) % 4);
+    for (const padded of [`${base64url}=`, `${base64url}==`]) {
+      const response = await doh.proxyRequest(
+        new Request(`https://proxy.test/api/doh/dns-query?dns=${padded}`, { method: "GET" }),
+        { upstreams: [{ endpoint: "https://upstream.test/dns-query" }], timeoutMs: 100, failover: false },
+      );
+      assert.equal(response.status, 400, padded.slice(-2));
+    }
+    assert.equal(fetches, 0);
+  });
+
+  await test("DoH GET rejects non-canonical base64url pad bits before fetching", async () => {
+    let fetches = 0;
+    globalThis.fetch = async () => {
+      fetches += 1;
+      return dnsAnswer();
+    };
+
+    const body = Buffer.from(validQuery());
+    const base64url = body.toString("base64url");
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const nonCanonical = [...alphabet]
+      .map((character) => `${base64url.slice(0, -1)}${character}`)
+      .find((candidate) => candidate !== base64url && Buffer.from(candidate, "base64url").equals(body));
+    assert.ok(nonCanonical, "fixture must have a non-zero unused-pad-bit variant");
+
     const response = await doh.proxyRequest(
-      new Request(`https://proxy.test/api/doh/dns-query?dns=${base64url}${padding}=`, { method: "GET" }),
+      new Request(`https://proxy.test/api/doh/dns-query?dns=${nonCanonical}`, { method: "GET" }),
       { upstreams: [{ endpoint: "https://upstream.test/dns-query" }], timeoutMs: 100, failover: false },
     );
 
@@ -873,7 +899,7 @@ try {
       const host = new URL(String(url)).hostname;
       if (host !== "last.test") return new Response("no", { status: 403 });
       const started = performance.now();
-      await new Promise((resolve, reject) => {
+      await new Promise((_resolve, reject) => {
         init.signal.addEventListener("abort", () => {
           lastTimeout = performance.now() - started;
           reject(new Error("aborted"));
@@ -1403,6 +1429,40 @@ try {
       "private, max-age=1",
       "arbitrarily large decimal values retain their exact difference",
     );
+  });
+
+  await test("Relayed max-age is exact at the 15/16-digit boundary of the fast path", async () => {
+    const options = { upstreams: [{ endpoint: "https://age-boundary.test/dns-query" }], timeoutMs: 500, failover: false };
+    const cases = [
+      // [cache-control, age, expected Cache-Control]
+      ["max-age=999999999999999", null, "private, max-age=300"],
+      ["max-age=999999999999999", "999999999999998", "private, max-age=1"],
+      ["max-age=999999999999999", "999999999999999", "no-store, max-age=0"],
+      ["max-age=999999999999999", "1000000000000000", "no-store, max-age=0"],
+      ["max-age=100000000000000000", "99999999999999999", "private, max-age=1"],
+      ["max-age=100", "999999999999999", "no-store, max-age=0"],
+    ];
+    for (const [cacheControl, age, expected] of cases) {
+      globalThis.fetch = async () => dnsAnswer(validResponse(), age === null ? { "cache-control": cacheControl } : { "cache-control": cacheControl, age });
+      const response = await doh.proxyRequest(getRequest(), options);
+      assert.equal(response.headers.get("cache-control"), expected, `${cacheControl} age=${age}`);
+    }
+  });
+
+  await test("provider routes reach their compiled-in upstream, repeatedly, and unknown ids are 404", async () => {
+    const hosts = [];
+    globalThis.fetch = async (url) => {
+      hosts.push(new URL(String(url)).hostname);
+      return dnsAnswer();
+    };
+    // Shared options must not change between requests: the same provider twice, then another.
+    for (const [id, host] of [["cloudflare", "cloudflare-dns.com"], ["cloudflare", "cloudflare-dns.com"], ["google", "dns.google"]]) {
+      const response = await doh.handleDoH(getRequest(), id);
+      assert.equal(response.status, 200, id);
+      assert.equal(hosts.at(-1), host, `${id} uses its own upstream`);
+    }
+    assert.equal(hosts.length, 3, "one upstream attempt per request, no failover");
+    assert.equal((await doh.handleDoH(getRequest(), "not-a-provider")).status, 404);
   });
 
   await test("GET upstream URLs drop a fragment and append dns= correctly", async () => {

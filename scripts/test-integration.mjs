@@ -44,13 +44,33 @@ function rawGet(base, path, { headers = {}, localAddress } = {}) {
   });
 }
 
+// Runtime settings that every app instance must set explicitly. A value left in
+// the developer's shell (for example TRUSTED_PROXIES=none) would otherwise change
+// what these tests measure, so it is removed from the inherited environment.
+const INHERITED_RUNTIME_SETTINGS = [
+  "CLIENT_IP_HEADERS",
+  "HAGEZI_ROTATION_MODE",
+  "HAGEZI_ROTATION_SECONDS",
+  "HAGEZI_UPSTREAM_ENDPOINTS",
+  "RATE_LIMIT_PER_MINUTE",
+  "TRUST_PROXY_HEADERS",
+  "TRUSTED_PROXIES",
+  "TRUSTED_PROXY_HOPS",
+];
+
+function hermeticEnvironment() {
+  const env = { ...process.env };
+  for (const name of INHERITED_RUNTIME_SETTINGS) delete env[name];
+  return env;
+}
+
 async function startApp(env) {
   const port = await freePort();
   const child = spawn(
     process.execPath,
     ["--require", "./server/socket-ip-preload.cjs", "node_modules/next/dist/bin/next", "start", "-p", String(port)],
     {
-      env: { ...process.env, HOSTNAME: "127.0.0.1", ...env },
+      env: { ...hermeticEnvironment(), HOSTNAME: "127.0.0.1", ...env },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );

@@ -6,14 +6,15 @@
  *
  * Starts the local mock upstream, runs <image> on the host network with
  * HAGEZI_UPSTREAM_ENDPOINTS pointing at it, and sends a real DoH GET. The test
- * passes only on `200 application/dns-message`, so a broken standalone bundle
- * or a missing socket-IP preload fails here (not just "the home page loads").
+ * passes only when the status, content type and complete DNS wire response
+ * match the mock answer, so a broken standalone bundle or socket-IP preload
+ * fails here (not just "the home page loads").
  * The container and the mock are always cleaned up, whatever the outcome; a
  * stale container with the same name from an interrupted run is removed first.
  */
 import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { DNS_MESSAGE, validQuery } from "./lib/dns-fixtures.mjs";
+import { DNS_MESSAGE, validQuery, validResponse } from "./lib/dns-fixtures.mjs";
 import { startMockUpstream } from "./lib/mock-upstream.mjs";
 
 const MOCK_PORT = 18053;
@@ -31,7 +32,9 @@ if (!image || !Number.isFinite(timeoutMs) || timeoutMs < 1) {
 
 const docker = (...args) => spawnSync("docker", args, { stdio: "inherit" });
 
-const url = `http://127.0.0.1:${APP_PORT}/api/doh/dns-query?dns=${Buffer.from(validQuery()).toString("base64url")}`;
+const query = validQuery();
+const expectedBody = Buffer.from(validResponse(query));
+const url = `http://127.0.0.1:${APP_PORT}/api/doh/dns-query?dns=${Buffer.from(query).toString("base64url")}`;
 const mock = await startMockUpstream(MOCK_PORT);
 let started = false;
 let result = "no response";
@@ -58,12 +61,16 @@ try {
       // deadline; cap it at 3 s or the remaining whole-millisecond budget.
       const signal = AbortSignal.timeout(Math.min(3_000, Math.floor(remainingMs)));
       const response = await fetch(url, { signal });
-      await response.arrayBuffer();
+      const body = Buffer.from(await response.arrayBuffer());
       if (performance.now() >= deadline) {
         result = "readiness deadline exceeded";
         break;
       }
-      result = `${response.status} ${response.headers.get("content-type")}`;
+      const responseSummary = `${response.status} ${response.headers.get("content-type")}`;
+      const bodyMatches = body.equals(expectedBody);
+      result = responseSummary === EXPECTED && bodyMatches
+        ? EXPECTED
+        : `${responseSummary}; DNS payload ${bodyMatches ? "matched" : `mismatched (${body.length} bytes)`}`;
     } catch (error) {
       result = String(error?.cause?.code ?? error?.message ?? error);
     }
