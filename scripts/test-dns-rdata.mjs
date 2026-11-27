@@ -221,7 +221,7 @@ test("pointer into the DNS header is rejected", () => {
   assert.equal(valid(response), false);
 });
 
-test("legacy name-bearing types (MINFO, RP, AFSDB, RT, SIG, PX, NXT, NAPTR) become compression targets", () => {
+test("legacy name-bearing types (MINFO, RP, AFSDB, RT, SIG, PX and NXT) become compression targets", () => {
   const owner = encodeName("example.com");
   const cases = [
     [14, [encodeName("rmail.example.com"), encodeName("email.example.com")], 0], // MINFO
@@ -231,7 +231,6 @@ test("legacy name-bearing types (MINFO, RP, AFSDB, RT, SIG, PX, NXT, NAPTR) beco
     [24, [Buffer.alloc(18), encodeName("sig.example.com"), Buffer.from([0xaa])], 18], // SIG
     [26, [u16(1), encodeName("map822.example.com"), encodeName("mapx400.example.com")], 2], // PX
     [30, [encodeName("next.example.com"), Buffer.from([0x00, 0x00, 0x00, 0x02])], 0], // NXT
-    [35, [u16(100), u16(10), characterString("u"), characterString("E2U+sip"), characterString(""), encodeName("sip.example.com")], 4 + 2 + 8 + 1], // NAPTR
   ];
   for (const [type, parts, nameOffsetInRdata] of cases) {
     const rr = resourceRecord(owner, type, Buffer.concat(parts));
@@ -300,6 +299,22 @@ test("RRSIG and NSEC embedded names reject compression and truncation", () => {
       Buffer.concat([prefix, Buffer.from([3, 97])]),
     );
     assert.equal(valid(buildResponse(QUERY, [truncated])), false, `type ${type}: truncated embedded name`);
+  }
+});
+
+test("SRV Target and NAPTR Replacement names must be uncompressed", () => {
+  const srv = (target) => resourceRecord("example.com", 33,
+    Buffer.concat([u16(0), u16(5), u16(5060), target]));
+  const naptr = (replacement) => resourceRecord("example.com", 35,
+    Buffer.concat([u16(100), u16(10), characterString("u"), characterString("E2U+sip"), characterString(""), replacement]));
+
+  for (const [type, record] of [[33, srv], [35, naptr]]) {
+    assert.equal(valid(buildResponse(QUERY, [record(encodeName("target.example.net"))])), true,
+      `type ${type}: uncompressed name is accepted`);
+    assert.equal(valid(buildResponse(QUERY, [record(PTR_QUESTION)])), false,
+      `type ${type}: a bare compression pointer is rejected`);
+    assert.equal(valid(buildResponse(QUERY, [record(Buffer.from([3, 99, 100, 110, 0xc0, 0x0c]))])), false,
+      `type ${type}: a name ending in a compression pointer is rejected`);
   }
 });
 
