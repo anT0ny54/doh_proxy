@@ -31,10 +31,11 @@ const TALINK_LAYOUT: RdataLayout = { fields: [NAME_UNCOMPRESSED, NAME_UNCOMPRESS
 const RRSIG_LAYOUT: RdataLayout = { fields: [18, NAME_UNCOMPRESSED], opaqueTail: true };
 
 /**
- * Compression is accepted for the RFC 1035 types and for legacy types that
- * RFC 3597, section 4 says receivers SHOULD decompress (RP, AFSDB, RT, SIG,
- * PX, NXT, NAPTR, SRV). Some records have conditional layouts and are handled
- * separately below. Unknown RDATA remains opaque by design.
+ * Compression is accepted for RFC 1035 types and legacy types whose own
+ * specifications permit it (RP, AFSDB, RT, SIG, PX and NXT). Types whose
+ * specifications prohibit compression use NAME_UNCOMPRESSED below, including
+ * the SRV Target and NAPTR Replacement fields. Some records have conditional
+ * layouts and are handled separately below. Unknown RDATA remains opaque.
  */
 const RDATA_LAYOUTS: ReadonlyMap<number, RdataLayout> = new Map([
   [2, SINGLE_NAME], // NS
@@ -54,8 +55,8 @@ const RDATA_LAYOUTS: ReadonlyMap<number, RdataLayout> = new Map([
   [23, { fields: [CHARACTER_STRING] }], // NSAP-PTR: historical RDATA is one character-string (RFC 1348)
   [24, { fields: [18, NAME], opaqueTail: true }], // SIG: fixed fields, signer name, signature
   [26, { fields: [2, NAME, NAME] }], // PX
-  [33, { fields: [6, NAME] }], // SRV: priority, weight, port, target
-  [35, { fields: [4, CHARACTER_STRING, CHARACTER_STRING, CHARACTER_STRING, NAME] }], // NAPTR
+  [33, { fields: [6, NAME_UNCOMPRESSED] }], // SRV: priority, weight, port, uncompressed target (RFC 2782)
+  [35, { fields: [4, CHARACTER_STRING, CHARACTER_STRING, CHARACTER_STRING, NAME_UNCOMPRESSED] }], // NAPTR: uncompressed Replacement (RFC 3403)
   [36, PREFERENCE_NAME_UNCOMPRESSED], // KX (RFC 2230: RDATA MUST NOT be compressed)
   [39, SINGLE_NAME_UNCOMPRESSED], // DNAME (RFC 6672: target MUST be uncompressed)
   [46, RRSIG_LAYOUT], // RRSIG (RFC 4034: Signer's Name MUST be uncompressed)
