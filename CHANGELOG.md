@@ -1,10 +1,10 @@
 # Changelog
 
-## [2.11.0] - 2026-11-27
+## [2.11.0]
 
 The project version remains 2.11.0. This is the latest modification log for the uploaded 2.11.0 project; no subsequent release or version is introduced.
 
-### Modification log (2026-11-28)
+### Modification log
 
 - `src/lib/client-ip.ts`: when `TRUST_PROXY_HEADERS=0`, resolve identity directly from the socket peer without compiling or checking the unused trusted-proxy matcher or reading forwarding headers.
 - `scripts/test-config.mjs`: add a regression test proving socket-only mode does not access trusted-proxy configuration or forwarding-header settings.
@@ -30,7 +30,7 @@ The project version remains 2.11.0. This is the latest modification log for the 
 - `README.md`: identify ESLint 10.16.0 as the current supported release checked on 2026-11-28, linking to the official release notes; retain the warning that the lockfile-pinned lint plugins still declare ESLint 9-only peer ranges.
 - Sixth-pass review of the selected base + pass 2 + pass 5 merge: all 49 files were re-read and cross-checked; no further production-code bug, dead/redundant code, file conflict or evidence-backed runtime optimization was found, so no application-code change was made. The pass 5 documentation supersedes the pass 2 README/CHANGELOG, while the pass 2 DNS parser and regression test remain in the merged tree.
 
-### Verification (2026-11-28)
+### Verification
 
 - Sixth-pass review used exactly `doh_proxy-main.zip`, `doh_proxy-pass2-modified-files.zip` and `doh_proxy-pass5-modified-files.zip` (base → pass 2 → pass 5). The merged project contains 49 files. The source, tests, scripts, workflows, documentation, license and dependency lockfile were reviewed; no further production-code changes were warranted. A source reference scan found all 82 CSS class selectors in use.
 - `npm test`: 156/156 tests passed on Node.js 22.16.0. Project dependencies were not installed; the test helper temporarily resolved `typescript` through a local symlink to the globally available TypeScript 5.8.3. The lockfile pins TypeScript 6.0.3, so this confirms test behavior but is not a pinned-toolchain run.
