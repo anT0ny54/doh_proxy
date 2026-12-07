@@ -63,6 +63,12 @@ export function oversizedResponse(query = validQuery()) {
 
 export const DNS_MESSAGE = "application/dns-message";
 
+/** A GET request for `query` in the RFC 8484 form clients send (`?dns=`, unpadded base64url). */
+export function getRequest(query = validQuery()) {
+  const dns = Buffer.from(query).toString("base64url");
+  return new Request(`https://proxy.test/api/doh/dns-query?dns=${dns}`, { method: "GET" });
+}
+
 /** Response init for a successful mocked upstream answer. */
 export function dnsAnswer(body = validResponse(), headers = {}) {
   return new Response(body, { status: 200, headers: { "content-type": DNS_MESSAGE, ...headers } });
