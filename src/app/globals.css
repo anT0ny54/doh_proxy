@@ -1,9 +1,7 @@
 /*
- * Dependency-free presentation layer.
- *
- * These local utilities intentionally preserve the stable class names already
- * used by the React components. That keeps the markup unchanged while allowing
- * Tailwind CSS, @tailwindcss/postcss, and postcss.config.mjs to be removed.
+ * Dependency-free presentation layer: a hand-written stylesheet with no build
+ * step. Each class name here is used by the components in src/app and
+ * src/components.
  */
 
 *,
