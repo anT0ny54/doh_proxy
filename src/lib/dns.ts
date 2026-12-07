@@ -633,11 +633,15 @@ function questionMatches(message: Uint8Array, range: QuestionRange, query: Parse
  * given, that it answers that query (transaction ID and Question section).
  */
 export function isValidDnsResponse(message: Uint8Array, query?: ParsedQuery): boolean {
+  // The transaction ID is one comparison, so check it before walking every
+  // record: a mismatched answer is rejected without paying for full validation.
+  // The length test keeps the 12-byte header read in bounds.
+  if (query !== undefined && (message.byteLength < 12 || readUint16(message, 0) !== query.id)) return false;
+
   const responseQuestion = validateStructure(message, true);
   if (responseQuestion === null) return false;
   if (!query) return true;
 
-  if (readUint16(message, 0) !== query.id) return false;
   // A QDCOUNT=0 response has no question section; the transaction ID is the
   // only match available.
   if (!responseQuestion.present) return true;

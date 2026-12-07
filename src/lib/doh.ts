@@ -50,7 +50,7 @@ export const MAX_IN_FLIGHT_PER_IP = 8;
 const BUSY_RETRY_AFTER_SECONDS = 1;
 // Upstream Cache-Control max-age is relayed for GET (capped) so clients can
 // cache answers; the proxy itself keeps no DNS cache.
-const MAX_RELAYED_MAX_AGE_SECONDS = 300n;
+const MAX_RELAYED_MAX_AGE_SECONDS = 300;
 
 // Circuit breaker configuration (failover endpoint only). State is per
 // runtime instance (best effort), which is enough to avoid hammering an
@@ -222,24 +222,19 @@ function normalize(endpoint: string): NormalizedDoHUpstream {
   return { endpoint, href, getPrefix: `${href}${url.search ? "&" : "?"}` };
 }
 
-// Every endpoint is parsed once. The fixed and operator-set upstreams are
-// seeded at module load, so production requests never parse a URL; only
-// endpoints injected by unit tests are added later.
-const NORMALIZED_BY_ENDPOINT = new Map<string, NormalizedDoHUpstream>();
-
 function isNormalized(upstream: UpstreamInput): upstream is NormalizedDoHUpstream {
   return "getPrefix" in upstream;
 }
 
+/**
+ * Production upstreams (the fixed providers, the HaGeZi list and any operator
+ * override) are normalized once at module load, so requests pass them through.
+ * Only ad-hoc endpoints (unit tests) are parsed here. Nothing is memoized: a
+ * per-endpoint cache would grow without bound if a caller ever derived
+ * endpoints from request data.
+ */
 function normalizeUpstream(upstream: UpstreamInput): NormalizedDoHUpstream {
-  // Rotated and provider entries are already normalized; per request they pass through.
-  if (isNormalized(upstream)) return upstream;
-  let normalized = NORMALIZED_BY_ENDPOINT.get(upstream.endpoint);
-  if (normalized === undefined) {
-    normalized = normalize(upstream.endpoint);
-    NORMALIZED_BY_ENDPOINT.set(upstream.endpoint, normalized);
-  }
-  return normalized;
+  return isNormalized(upstream) ? upstream : normalize(upstream.endpoint);
 }
 
 const NORMALIZED_HAGEZI_UPSTREAMS = HAGEZI_UPSTREAMS.map(normalizeUpstream);
@@ -561,7 +556,6 @@ async function readResponseBody(response: Response): Promise<Uint8Array | null> 
     }
   }
 
-  if (chunks.length === 0) return new Uint8Array(0);
   if (chunks.length === 1) return chunks[0];
   return concatChunks(chunks, total);
 }
@@ -614,9 +608,12 @@ function fetchUpstream(
 
 /**
  * Finds Cache-Control directives without treating commas inside quoted
- * extension values as separators. Returns null for malformed quoting or when
- * no usable max-age is present. If max-age occurs more than once, RFC 9111
- * permits using the first occurrence; no-cache/no-store always win.
+ * extension values as separators. Returns the max-age as canonical decimal
+ * digits, or null when the answer must not be cached: malformed quoting, no
+ * max-age, a malformed max-age, or max-age occurring more than once with
+ * different values (RFC 9111 section 4.2.1 treats conflicting freshness values
+ * as invalid, so none is trusted). Identical duplicates are not a conflict.
+ * no-cache/no-store always win.
  */
 function parseCacheControlMaxAge(cacheControl: string): string | null {
   let start = 0;
@@ -634,10 +631,14 @@ function parseCacheControlMaxAge(cacheControl: string): string | null {
       const equals = directive.indexOf("=");
       const name = (equals < 0 ? directive : directive.slice(0, equals)).trim().toLowerCase();
       if (name === "no-store" || name === "no-cache") return null;
-      if (name === "max-age" && maxAge === null) {
+      if (name === "max-age") {
+        // Every occurrence is validated, not only the first: a malformed later
+        // max-age makes the freshness information invalid.
         const value = equals < 0 ? "" : directive.slice(equals + 1).trim();
         if (!/^\d+$/.test(value)) return null;
-        maxAge = value;
+        const canonical = value.replace(/^0+(?=\d)/, "");
+        if (maxAge !== null && maxAge !== canonical) return null;
+        maxAge = canonical;
       }
       continue;
     }
@@ -663,26 +664,21 @@ function relayedMaxAge(cacheControl: string | null, age: string | null): number 
   if (!cacheControl) return 0;
   const maxAgeValue = parseCacheControlMaxAge(cacheControl);
   if (maxAgeValue === null) return 0;
-  // Fast path: values up to 15 digits are exact as Numbers, so the common case
-  // skips BigInt. Longer values take the exact BigInt path below.
-  if (maxAgeValue.length <= 15 && (age === null || age.trim().length <= 15)) {
-    const ageValue = age === null ? "0" : age.trim();
-    if (!/^\d+$/.test(ageValue)) return 0;
-    const remaining = Number(maxAgeValue) - Number(ageValue);
-    return remaining <= 0 ? 0 : Math.min(remaining, Number(MAX_RELAYED_MAX_AGE_SECONDS));
-  }
-  // Both directives use decimal delta-seconds with no digit-count limit.
-  // BigInt preserves the exact difference even when both values exceed
-  // Number.MAX_SAFE_INTEGER; only the small, capped result becomes a Number.
   // A present but malformed Age ("1e9", "-1", "12 34") is untrustworthy, so the
   // answer is not cached at all rather than relayed with its full max-age.
-  const maxAge = BigInt(maxAgeValue);
-  const maxAgeLimit = MAX_RELAYED_MAX_AGE_SECONDS;
   const ageValue = age === null ? "0" : age.trim();
   if (!/^\d+$/.test(ageValue)) return 0;
-  const remaining = maxAge - BigInt(ageValue);
+  // Values up to 15 digits are exact as Numbers, so the common case skips BigInt.
+  // Both directives use decimal delta-seconds with no digit-count limit: longer
+  // values take the exact BigInt path, and only the small, capped result becomes
+  // a Number.
+  if (maxAgeValue.length <= 15 && ageValue.length <= 15) {
+    const remaining = Number(maxAgeValue) - Number(ageValue);
+    return remaining <= 0 ? 0 : Math.min(remaining, MAX_RELAYED_MAX_AGE_SECONDS);
+  }
+  const remaining = BigInt(maxAgeValue) - BigInt(ageValue);
   if (remaining <= 0n) return 0;
-  return Number(remaining > maxAgeLimit ? maxAgeLimit : remaining);
+  return remaining > BigInt(MAX_RELAYED_MAX_AGE_SECONDS) ? MAX_RELAYED_MAX_AGE_SECONDS : Number(remaining);
 }
 
 export async function proxyRequest(request: NextRequest, options: DoHOptions): Promise<NextResponse> {
@@ -731,27 +727,18 @@ async function proxyRequestInternal(
   // over to (failover); a single fixed upstream is always tried.
   const failover = options.failover !== false;
   const configured = typeof options.upstreams === "function" ? options.upstreams(clientKey) : options.upstreams;
-  // Skip upstreams whose breaker is open, in the same pass that normalizes
-  // them. When *all* of them are open, keep probing (a probe is what lets a
-  // recovered upstream close its breaker, and a dead-looking upstream may still
-  // answer), but each upstream is probed by at most one request at a time
-  // instead of by every concurrent request. Provider routes try exactly one
-  // upstream, so only that one is normalized.
+  // Drop upstreams whose breaker is open. When *all* of them are open, keep
+  // probing (a probe is what lets a recovered upstream close its breaker, and a
+  // dead-looking upstream may still answer), but each upstream is probed by at
+  // most one request at a time instead of by every concurrent request. Provider
+  // routes try exactly one upstream, so only that one is normalized.
   let upstreams: readonly NormalizedDoHUpstream[];
   let probeAll = false;
   if (failover) {
-    const selected: NormalizedDoHUpstream[] = [];
-    for (const candidate of configured) {
-      const upstream = normalizeUpstream(candidate);
-      if (!isCircuitBreakerOpen(upstream.endpoint)) selected.push(upstream);
-    }
-    probeAll = selected.length === 0;
-    if (probeAll) {
-      // Every upstream is open: fall back to the full list. Normalized entries
-      // are already cached, so this is a second pass over the same objects.
-      for (const candidate of configured) selected.push(normalizeUpstream(candidate));
-    }
-    upstreams = selected;
+    const all = configured.map(normalizeUpstream);
+    const available = all.filter((upstream) => !isCircuitBreakerOpen(upstream.endpoint));
+    probeAll = available.length === 0;
+    upstreams = probeAll ? all : available;
   } else {
     upstreams = configured.slice(0, 1).map(normalizeUpstream);
   }

@@ -32,9 +32,10 @@ function expandIpv6(ip: string): number[] {
 }
 
 /**
- * Parses an address header value or socket address. Valid port/bracket
- * wrappers are removed; a valid, nonempty scope ID is accepted only on IPv6.
- * IPv4-mapped IPv6 addresses collapse to IPv4. Invalid decorations return
+ * Parses an address header value or socket address. Valid port and IPv6
+ * bracket wrappers are removed; a valid, nonempty scope ID is accepted only on
+ * IPv6. IPv4-mapped IPv6 addresses collapse to IPv4. Invalid decorations, and
+ * brackets around an IPv4 address (brackets delimit IPv6 literals only), return
  * undefined instead of being silently stripped from a valid-looking prefix.
  */
 function canonicalIp(raw: string): CanonicalIp | undefined {
@@ -43,6 +44,7 @@ function canonicalIp(raw: string): CanonicalIp | undefined {
   // a valid-looking address prefix followed by arbitrary trailing characters.
   if (value.length === 0 || value.length > MAX_HEADER_ENTRY_LENGTH) return undefined;
 
+  let bracketed = false;
   if (value.startsWith("[")) {
     const close = value.indexOf("]");
     if (close === -1) return undefined;
@@ -52,6 +54,7 @@ function canonicalIp(raw: string): CanonicalIp | undefined {
       if (!port || Number(port[1]) > 65_535) return undefined;
     }
     value = value.slice(1, close);
+    bracketed = true;
   } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(value)) {
     const separator = value.lastIndexOf(":");
     if (Number(value.slice(separator + 1)) > 65_535) return undefined;
@@ -69,7 +72,7 @@ function canonicalIp(raw: string): CanonicalIp | undefined {
   }
 
   const family = isIP(value);
-  if (family === 4) return hasZone ? undefined : { address: value, family: 4 };
+  if (family === 4) return hasZone || bracketed ? undefined : { address: value, family: 4 };
   if (family !== 6) return undefined;
 
   const groups = expandIpv6(value);

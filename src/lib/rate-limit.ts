@@ -3,8 +3,9 @@
  *
  * Each key keeps the count of the current fixed window and of the previous
  * one; the previous count is weighted by how much of it still overlaps the
- * rolling window. That removes the 2x burst a plain fixed window allows
- * around window boundaries, at the same O(1) cost.
+ * rolling window. This smooths the boundary burst of a plain fixed window,
+ * while remaining an approximation rather than exact per-request accounting,
+ * at the same O(1) cost.
  *
  * Windows are aligned to multiples of the window length on the clock the
  * caller supplies, and a bucket is (re)inserted into the Map whenever it moves
