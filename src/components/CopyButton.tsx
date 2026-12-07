@@ -34,11 +34,21 @@ async function writeClipboard(value: string): Promise<boolean> {
 export default function CopyButton({ value, label }: { value: string; label: string }) {
   const [status, setStatus] = useState<CopyState>("idle");
   const timer = useRef<number | undefined>(undefined);
+  const mounted = useRef(false);
 
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      window.clearTimeout(timer.current);
+    };
+  }, []);
 
   async function copy() {
     const ok = await writeClipboard(value);
+    // The button may have unmounted while the clipboard write was pending; in
+    // that case neither the status nor the reset timer may be started.
+    if (!mounted.current) return;
     setStatus(ok ? "copied" : "failed");
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setStatus("idle"), 1600);
