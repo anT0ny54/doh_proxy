@@ -1,8 +1,9 @@
 /**
  * Node.js proxy for the DoH endpoints: per-client rate limiting.
  *
- * Limit: RATE_LIMIT_PER_MINUTE requests (default 100) per rolling 60 seconds
- * per client, in BOTH trust modes:
+ * Budget: approximately RATE_LIMIT_PER_MINUTE requests (default 100) per
+ * client over a rolling 60 seconds, using a weighted two-window counter in
+ * BOTH trust modes:
  *
  * - TRUST_PROXY_HEADERS=1 (default): the client is identified by the trusted
  *   forwarding header (CLIENT_IP_HEADERS / TRUSTED_PROXY_HOPS; platform default
