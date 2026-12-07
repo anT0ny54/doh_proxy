@@ -83,9 +83,9 @@ jobs:
       - name: Production dependency audit
         run: npm audit --package-lock-only --omit=dev --audit-level=high
 
-      # Advisory: the remaining findings are dev-only. The braces/micromatch/
-      # fast-glob chain is lint-time only and its advisory has no patched
-      # release (vulnerable range "*"), so this step reports but never blocks.
+      # Advisory: covers devDependencies (lint-time tooling only, never shipped).
+      # It reports but never blocks, so a new dev-only advisory is visible
+      # without stopping a release.
       - name: Full audit including devDependencies (advisory)
         run: npm audit --package-lock-only --audit-level=moderate
         continue-on-error: true
