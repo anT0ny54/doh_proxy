@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { dnsAnswer, validQuery } from "./lib/dns-fixtures.mjs";
+import { dnsAnswer, getRequest } from "./lib/dns-fixtures.mjs";
 import { importDoh, importSource } from "./lib/transpile-source.mjs";
 
 const config = await importSource("lib/config.ts");
@@ -302,6 +302,10 @@ test("normalizeIp validates address decorations, collapses IPv4-mapped IPv6 and 
     ["2001:db8::1%eth0/64", undefined],
     ["2001:db8::1%eth 0", undefined],
     [`2001:db8::1${"x".repeat(129)}`, undefined],
+    // Brackets delimit IPv6 literals only; a bracketed IPv4 address is malformed.
+    ["[1.2.3.4]", undefined],
+    ["[1.2.3.4]:80", undefined],
+    ["[::ffff:1.2.3.4]", "1.2.3.4"],
     ["garbage", undefined],
     ["999.1.1.1", undefined],
     ["::::", undefined],
@@ -416,12 +420,9 @@ test("requests without a client key only count against the global in-flight ceil
     return dnsAnswer();
   };
   try {
-    const dns = Buffer.from(validQuery()).toString("base64url");
     const options = { upstreams: [{ endpoint: "https://no-key.test/dns-query" }], timeoutMs: 2_000, failover: false };
     const count = doh.MAX_IN_FLIGHT_PER_IP + 1;
-    const held = Array.from({ length: count }, () =>
-      doh.proxyRequest(new Request(`https://proxy.test/api/doh/dns-query?dns=${dns}`), options),
-    );
+    const held = Array.from({ length: count }, () => doh.proxyRequest(getRequest(), options));
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(calls, count);
     release();

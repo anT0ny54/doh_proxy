@@ -1,14 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dnsAnswer, validQuery } from "./lib/dns-fixtures.mjs";
+import { dnsAnswer, getRequest } from "./lib/dns-fixtures.mjs";
 import { importDoh } from "./lib/transpile-source.mjs";
 
 const doh = await importDoh();
-
-function getRequest() {
-  const dns = Buffer.from(validQuery()).toString("base64url");
-  return new Request(`https://proxy.test/api/doh/dns-query?dns=${dns}`, { method: "GET" });
-}
 
 const originalFetch = globalThis.fetch;
 try {

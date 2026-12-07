@@ -231,3 +231,15 @@ test("still rejects responses with more than one question", () => {
   response[5] = 2; // QDCOUNT = 2 is never legal
   assert.equal(matches(response, validQuery), false);
 });
+
+test("a response shorter than the DNS header is rejected before its transaction ID is read", () => {
+  const query = dns.parseQuery(validQuery);
+  assert.ok(query);
+  // Two bytes carry a matching ID but cannot be a message; the 12-byte header
+  // length test must reject it without reading past the end.
+  const truncated = Uint8Array.from([validQuery[0], validQuery[1]]);
+  assert.equal(dns.isValidDnsResponse(truncated, query), false);
+  assert.equal(dns.isValidDnsResponse(new Uint8Array(0), query), false);
+  // Without a query there is nothing to match, so only structure applies.
+  assert.equal(dns.isValidDnsResponse(truncated), false);
+});

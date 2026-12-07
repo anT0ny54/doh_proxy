@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dnsAnswer, oversizedResponse, validQuery, validResponse } from "./lib/dns-fixtures.mjs";
+import { dnsAnswer, getRequest, oversizedResponse, validQuery, validResponse } from "./lib/dns-fixtures.mjs";
 import { importDoh } from "./lib/transpile-source.mjs";
 
 // Rotation/override settings are exercised in test-config.mjs.
@@ -10,11 +10,6 @@ delete process.env.HAGEZI_ROTATION_MODE;
 delete process.env.HAGEZI_ROTATION_SECONDS;
 
 const doh = await importDoh();
-
-function getRequest(query = validQuery()) {
-  const dns = Buffer.from(query).toString("base64url");
-  return new Request(`https://proxy.test/api/doh/dns-query?dns=${dns}`, { method: "GET" });
-}
 
 function postRequest(body = validQuery()) {
   return {
@@ -41,6 +36,25 @@ async function withManualClock(body) {
     await body(clock);
   } finally {
     performance.now = original;
+  }
+}
+
+/**
+ * Runs `body` with both clocks replaced: performance.now() advances only through
+ * `clock.monotonic`, and Date.now() is the real wall clock plus `clock.wallOffset`.
+ * The real clocks are restored afterwards.
+ */
+async function withClocks(body) {
+  const realWallNow = Date.now;
+  const originalMonotonicNow = performance.now;
+  const clock = { monotonic: originalMonotonicNow.call(performance), wallOffset: 0 };
+  performance.now = () => clock.monotonic;
+  Date.now = () => realWallNow() + clock.wallOffset;
+  try {
+    await body(clock);
+  } finally {
+    Date.now = realWallNow;
+    performance.now = originalMonotonicNow;
   }
 }
 
@@ -722,14 +736,6 @@ try {
   });
 
   await test("Circuit-breaker cooldown uses monotonic time, not wall-clock jumps", async () => {
-    const realWallNow = Date.now;
-    const originalPerformanceNow = performance.now;
-    const realMonotonicNow = originalPerformanceNow.bind(performance);
-    let monotonic = realMonotonicNow();
-    let wallOffset = 0;
-    performance.now = () => monotonic;
-    Date.now = () => realWallNow() + wallOffset;
-
     const hits = { a: 0, b: 0 };
     let aHealthy = false;
     globalThis.fetch = async (url) => {
@@ -749,31 +755,22 @@ try {
       failover: true,
     };
 
-    try {
+    await withClocks(async (clock) => {
       for (let i = 0; i < 3; i += 1) assert.equal((await doh.proxyRequest(getRequest(), options)).status, 200);
       assert.equal(hits.a, 3, "three failures trip the breaker");
 
-      wallOffset += 60 * 60 * 1_000;
+      clock.wallOffset += 60 * 60 * 1_000;
       assert.equal((await doh.proxyRequest(getRequest(), options)).status, 200);
       assert.equal(hits.a, 3, "a forward wall-clock jump must not expire the cooldown");
 
-      monotonic += 31_000;
+      clock.monotonic += 31_000;
       aHealthy = true;
       assert.equal((await doh.proxyRequest(getRequest(), options)).status, 200);
       assert.equal(hits.a, 4, "elapsed monotonic time permits a half-open recovery probe");
-    } finally {
-      Date.now = realWallNow;
-      performance.now = originalPerformanceNow;
-    }
+    });
   });
 
   await test("A wall-clock jump does not expire an active half-open probe", async () => {
-    const realWallNow = Date.now;
-    const originalPerformanceNow = performance.now;
-    const realMonotonicNow = originalPerformanceNow.bind(performance);
-    let monotonic = realMonotonicNow();
-    performance.now = () => monotonic;
-
     const hits = { a: 0, b: 0 };
     let hangProbe = false;
     let releaseProbe;
@@ -797,24 +794,21 @@ try {
       failover: true,
     };
 
-    try {
+    await withClocks(async (clock) => {
       for (let i = 0; i < 3; i += 1) assert.equal((await doh.proxyRequest(getRequest(), options)).status, 200);
-      monotonic += 31_000;
+      clock.monotonic += 31_000;
       hangProbe = true;
       const pendingProbe = doh.proxyRequest(getRequest(), options);
       await new Promise((resolve) => setTimeout(resolve, 10));
       assert.equal(hits.a, 4, "the first half-open probe has started");
 
-      Date.now = () => realWallNow() + 60 * 60 * 1_000;
+      clock.wallOffset += 60 * 60 * 1_000;
       assert.equal((await doh.proxyRequest(getRequest(), options)).status, 200);
       assert.equal(hits.a, 4, "a wall-clock jump must not expire the active probe lease");
 
       releaseProbe();
       assert.equal((await pendingProbe).status, 200);
-    } finally {
-      Date.now = realWallNow;
-      performance.now = originalPerformanceNow;
-    }
+    });
   });
 
   await test("DoH GET rejects RFC 8484-forbidden base64url padding before fetching", async () => {
@@ -1368,6 +1362,34 @@ try {
       (await responseFor('max-age=120, extension="unterminated')).headers.get("cache-control"),
       "no-store, max-age=0",
       "malformed quoted directives fail closed",
+    );
+  });
+
+  await test("Conflicting or malformed duplicate max-age directives make the answer uncacheable", async () => {
+    const options = { upstreams: [{ endpoint: "https://duplicate-max-age.test/dns-query" }], timeoutMs: 500, failover: false };
+    const responseFor = async (cacheControl) => {
+      globalThis.fetch = async () => dnsAnswer(validResponse(), { "cache-control": cacheControl });
+      return doh.proxyRequest(getRequest(), options);
+    };
+
+    for (const cacheControl of [
+      "max-age=60, max-age=120",
+      "max-age=120, max-age=60",
+      "max-age=60, max-age=abc",
+      "max-age=abc, max-age=60",
+      "max-age=60, public, max-age=600",
+    ]) {
+      assert.equal((await responseFor(cacheControl)).headers.get("cache-control"), "no-store, max-age=0", cacheControl);
+    }
+    assert.equal(
+      (await responseFor("max-age=60, max-age=60")).headers.get("cache-control"),
+      "private, max-age=60",
+      "identical duplicates are not a conflict",
+    );
+    assert.equal(
+      (await responseFor("max-age=060, max-age=60")).headers.get("cache-control"),
+      "private, max-age=60",
+      "leading zeros do not make equal values differ",
     );
   });
 
