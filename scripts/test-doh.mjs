@@ -100,6 +100,65 @@ try {
     assert.equal(response.status, 502);
   });
 
+  await test("Discarded upstream responses abort the attempt even when body cancellation stalls", async () => {
+    const oversized = new Uint8Array(65_536);
+    const cases = [
+      {
+        name: "retryable status",
+        status: 503,
+        headers: {},
+        streamedOversize: false,
+      },
+      {
+        name: "wrong content type",
+        status: 200,
+        headers: { "content-type": "text/html" },
+        streamedOversize: false,
+      },
+      {
+        name: "oversized declared body",
+        status: 200,
+        headers: { "content-type": "application/dns-message", "content-length": "65536" },
+        streamedOversize: false,
+      },
+      {
+        name: "oversized streamed body",
+        status: 200,
+        headers: { "content-type": "application/dns-message" },
+        streamedOversize: true,
+      },
+    ];
+
+    for (const [index, scenario] of cases.entries()) {
+      let attemptSignal;
+      let cancellationStarted = false;
+      globalThis.fetch = async (_url, init) => {
+        attemptSignal = init.signal;
+        const body = new ReadableStream({
+          start(controller) {
+            if (scenario.streamedOversize) controller.enqueue(oversized);
+          },
+          cancel() {
+            cancellationStarted = true;
+            // Simulate a stream source whose cancellation never settles.
+            return new Promise(() => {});
+          },
+        });
+        return new Response(body, { status: scenario.status, headers: scenario.headers });
+      };
+
+      const response = await doh.proxyRequest(getRequest(), {
+        upstreams: [{ endpoint: `https://discard-${index}.test/dns-query` }],
+        timeoutMs: 1_000,
+        failover: false,
+      });
+
+      assert.equal(response.status, 502, scenario.name);
+      assert.equal(cancellationStarted, true, `${scenario.name}: body cancellation should be attempted`);
+      assert.equal(attemptSignal.aborted, true, `${scenario.name}: the fetch attempt must be aborted`);
+    }
+  });
+
   await test("DoH failover retries a retryable upstream status", async () => {
     const calls = [];
     globalThis.fetch = async (url) => {
@@ -146,8 +205,8 @@ try {
   });
 
   await test("The upstream deadline still fires after garbage collection", async () => {
-    // Regression guard: AbortSignal.any() over an unreferenced
-    // AbortSignal.timeout() stops firing once the timeout signal is collected.
+    // Regression guard: the deadline must still fire after a garbage collection
+    // while the attempt is pending (the timer keeps the attempt's controller alive).
     globalThis.fetch = (_url, init) =>
       new Promise((_, reject) => {
         init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
@@ -208,9 +267,10 @@ try {
     });
 
     assert.equal(response.status, 408);
-    // The 25 ms cancel timeout plus event-loop overhead can exceed 400 ms on a
-    // loaded runner; the bound that matters is that it stays far below the
-    // request deadline.
+    // Cancellation is bounded by STREAM_CANCEL_TIMEOUT_MS (25 ms), so the 408
+    // returns close to the 40 ms request deadline. The 1 s ceiling does not
+    // assert timing precision; it only fails if cancellation can hang
+    // indefinitely, since a loaded runner can add event-loop delay.
     assert.ok(performance.now() - started < 1_000, "body cancellation must not extend the deadline indefinitely");
   });
 
@@ -542,6 +602,57 @@ try {
       assert.equal(after.status, 200);
     }
     assert.deepEqual(seen, ["first.test", "first.test", "first.test"]);
+  });
+
+  await test("Client-abort listeners never outlive their attempt, on every outcome", async () => {
+    const listeners = new Set();
+    const clientSignal = (aborted = false) => ({
+      aborted,
+      addEventListener(type, listener) { if (type === "abort") listeners.add(listener); },
+      removeEventListener(type, listener) { if (type === "abort") listeners.delete(listener); },
+    });
+    const query = Buffer.from(validQuery()).toString("base64url");
+    const request = (signal) => ({
+      method: "GET",
+      url: `https://proxy.test/api/doh/dns-query?dns=${query}`,
+      headers: new Headers(),
+      body: null,
+      signal,
+    });
+    const abortAware = async (_url, init) => {
+      if (init.signal.aborted) throw new DOMException("aborted", "AbortError");
+      return dnsAnswer();
+    };
+
+    // Success on the first attempt.
+    globalThis.fetch = abortAware;
+    let response = await doh.proxyRequest(request(clientSignal()), {
+      upstreams: [{ endpoint: "https://listener-ok.test/dns-query" }], timeoutMs: 1_000, failover: true,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(listeners.size, 0, "success path removes its listener");
+
+    // Retryable failure, then success: each attempt cleans up its own listener.
+    let calls = 0;
+    globalThis.fetch = async (url, init) => {
+      calls += 1;
+      if (calls === 1) return new Response(null, { status: 503 });
+      return abortAware(url, init);
+    };
+    response = await doh.proxyRequest(request(clientSignal()), {
+      upstreams: [{ endpoint: "https://listener-retry-a.test/dns-query" }, { endpoint: "https://listener-retry-b.test/dns-query" }],
+      timeoutMs: 1_000, failover: true,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(listeners.size, 0, "failover path removes every attempt's listener");
+
+    // Client already gone before the request starts: no listener is left behind.
+    globalThis.fetch = abortAware;
+    response = await doh.proxyRequest(request(clientSignal(true)), {
+      upstreams: [{ endpoint: "https://listener-gone.test/dns-query" }], timeoutMs: 1_000, failover: true,
+    });
+    assert.equal(response.status, 502);
+    assert.equal(listeners.size, 0, "an already-aborted client adds no listener");
   });
 
   await test("Wall-clock jumps do not truncate the request deadline or skip failover", async () => {
@@ -1405,7 +1516,7 @@ try {
     assert.equal((await doh.proxyRequest(getRequest(), options)).headers.get("cache-control"), "private, max-age=120");
   });
 
-  await test("Relayed max-age treats valid Age values longer than nine digits as expired", async () => {
+  await test("Relayed max-age: an Age above max-age expires the answer at any digit count", async () => {
     const options = { upstreams: [{ endpoint: "https://age.test/dns-query" }], timeoutMs: 500, failover: false };
     globalThis.fetch = async () => dnsAnswer(validResponse(), { "cache-control": "max-age=120", age: "1000000000" });
     assert.equal(

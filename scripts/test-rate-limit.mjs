@@ -24,8 +24,8 @@ test("keys are independent", () => {
 test("sliding window: no double burst across a window boundary", () => {
   const limiter = new RateLimiter(10, 60_000, 100);
   for (let i = 0; i < 10; i += 1) assert.equal(limiter.check("a", 59_000).limited, false);
-  // A fixed window would allow 10 more at 60_000; the previous window still
-  // weighs ~98% here, so the client stays limited.
+  // A fixed window would allow 10 more at 60_000; at the boundary the previous
+  // window still weighs 100%, so the client stays limited.
   assert.equal(limiter.check("a", 60_000).limited, true);
   // Halfway through the next window half of the previous count has decayed.
   let allowed = 0;

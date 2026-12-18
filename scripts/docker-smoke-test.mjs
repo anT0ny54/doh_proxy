@@ -37,6 +37,7 @@ const expectedBody = Buffer.from(validResponse(query));
 const url = `http://127.0.0.1:${APP_PORT}/api/doh/dns-query?dns=${Buffer.from(query).toString("base64url")}`;
 const mock = await startMockUpstream(MOCK_PORT);
 let started = false;
+let licenseOk = false;
 let result = "no response";
 
 try {
@@ -51,8 +52,18 @@ try {
       image,
     ).status === 0;
 
+  // The runtime image is a distributed copy of the program; keep its license
+  // text alongside the standalone server and fail the smoke test if omitted.
+  if (started) {
+    licenseOk = docker(
+      "exec", CONTAINER, "node", "-e",
+      "const fs = require('node:fs'); const license = fs.statSync('/app/LICENSE'); if (!license.isFile() || license.size === 0) process.exit(1)",
+    ).status === 0;
+    if (!licenseOk) result = "container is missing /app/LICENSE";
+  }
+
   const deadline = performance.now() + timeoutMs;
-  while (started && result !== EXPECTED) {
+  while (started && licenseOk && result !== EXPECTED) {
     const remainingMs = deadline - performance.now();
     if (remainingMs < 1) break;
 
