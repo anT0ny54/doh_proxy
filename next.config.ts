@@ -22,11 +22,10 @@ const documentCsp =
 // it. Both platforms set their own build-time environment variable, so use
 // that to scope standalone output to self-hosted (e.g. Docker) builds only.
 const platform = process.env.VERCEL ? "vercel" : process.env.NETLIFY ? "netlify" : "self-hosted";
-const isManagedPlatformBuild = platform !== "self-hosted";
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
-  output: isManagedPlatformBuild ? undefined : "standalone",
+  output: platform === "self-hosted" ? "standalone" : undefined,
   // Inlined into server code: the platform selects the unforgeable client-IP
   // header by default (see src/lib/config.ts); only the version string of
   // package.json is inlined (upstream User-Agent), not the whole file.

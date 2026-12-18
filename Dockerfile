@@ -42,6 +42,7 @@ COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 # TRUSTED_PROXIES check and the fallback) and sets tight HTTP request/header
 # timeouts for slow clients.
 COPY --chown=node:node server/socket-ip-preload.cjs ./
+COPY --chown=node:node LICENSE ./LICENSE
 
 USER node
 EXPOSE 8367

@@ -1,16 +1,31 @@
 # Changelog
 
-## [2.11.1]
+## [2.11.2]
 
 ### Modification log
 
-- `src/lib/dns.ts`: `isValidDnsResponse` compares the transaction ID before walking the answer's records, so a mismatched answer is rejected without full validation. The same check rejects a message shorter than the 12-byte header before it is read. Accepted and rejected results are unchanged; only the order of the checks differs.
-- `src/components/CopyButton.tsx`: a clipboard write that finishes after the button has unmounted no longer starts the 1.6-second status-reset timer or updates state.
-- `scripts/test-dns.mjs`: regression case for a response shorter than the DNS header, with and without a parsed query.
-- `README.md`: review record and checklist updated to this pass.
+- `src/lib/doh.ts`: the two upstream request header sets (GET and POST) are built once at module load instead of on every upstream attempt. `fetch()` copies them, so sharing is safe. Behavior is unchanged.
+- `src/proxy.ts`: comment corrected. OPTIONS and HEAD pass through to the route, which answers 204; the proxy does not answer them itself. Behavior is unchanged.
+- `README.md`: the `X-Forwarded-For` fallback is described as it works: an unusable entry skips that header, the next name in `CLIENT_IP_HEADERS` is tried, and the socket address is used only when no header yields an address.
+- `scripts/test-doh.mjs`: comment corrected for the body-cancellation bound (25 ms cancel timeout, 1 s ceiling).
+- `scripts/test-rate-limit.mjs`: comment corrected: the previous window weighs 100% at the window boundary, not about 98%.
+- `package.json`, `package-lock.json`: unchanged. The version remains 2.11.2.
+
+### Review scope and result
+
+- All project files were read: source, tests, configuration, workflows, README, CHANGELOG, the socket-IP preload and the Dockerfile.
+- Dead code: none found. TypeScript with `noUnusedLocals` and `noUnusedParameters` reports no unused locals, parameters or imports in `src/`, and the same check on the test scripts and the preload reports none. Every export has a consumer. No CSS rule is unused.
+- Bugs: no functional defect was found. The DNS parser survived 900,000 mutated inputs and the client-IP and header parsers 200,000 inputs without an exception. The socket preload splits a body at exactly 4097 bytes and records the peer address.
+- Conflicts: README and code disagreed on the `X-Forwarded-For` fallback order (fixed). Three test and source comments disagreed with their assertions or with the code (fixed). The README's lockfile version claims match `package-lock.json`.
 
 ### Verification
 
-- Node.js 22 with TypeScript 6.0.3 (the version in the lockfile): `node --expose-gc --test` on the eight unit suites passes 158/158 (157 on the unmodified tree plus the new case).
-- `tsc` with `--noUnusedLocals --noUnusedParameters` over `src/` reports no unused-symbol diagnostics.
-- Not run in this environment (no network access to install dependencies, no Docker daemon): `npm ci`, `npm run lint`, `npm run build`, `npm run test:integration` and the Docker smoke test. CI runs them on push.
+- Unit tests: 160/160 pass (`npm test`), identical before and after this change.
+- Integration tests: 16 declared; not run in this environment because the Next.js build dependencies are not installed.
+- `npm run lint`, `npm run typecheck`, `npm run build`, the Docker build and the Docker smoke test: not run in this environment. CI runs them on push.
+
+### Open items (not changed in this release)
+
+- The lockfile pins ESLint 9.39.5, which is past end-of-life. Migrate ESLint together with `eslint-plugin-import`, `eslint-plugin-jsx-a11y` and `eslint-plugin-react`, which currently declare peer ranges that stop at ESLint 9.
+- `docker-publish.yml` builds the image twice (once for the smoke test, once to push). Pushing the smoke-tested image instead would save a build; not changed because the CI change cannot be verified here.
+- On managed platforms (Vercel, Netlify), an oversized chunked POST body can reach the route truncated to a valid-looking prefix, because the socket-IP preload that splits the crossing chunk is not loaded there. Documented in the README; not changed.
