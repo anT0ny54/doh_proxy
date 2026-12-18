@@ -16,6 +16,5 @@ build
 eslint.config.mjs
 netlify.toml
 keep-alive.txt
-LICENSE
 .gitattributes
 .gitignore
