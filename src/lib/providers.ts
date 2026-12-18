@@ -1,6 +1,6 @@
 import type { FixedUpstream } from "@/lib/upstreams";
 
-export interface DoHProvider extends FixedUpstream {
+interface DoHProvider extends FixedUpstream {
   readonly id: string;
   readonly name: string;
 }

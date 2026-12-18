@@ -28,8 +28,8 @@ const MAX_TRUSTED_PROXY_HOPS = 16;
  */
 const DEFAULT_TRUSTED_PROXIES: readonly string[] = Object.freeze(["loopback", "private"]);
 
-export type Platform = "vercel" | "netlify" | "self-hosted";
-export type RotationMode = "client" | "request" | "time";
+type Platform = "vercel" | "netlify" | "self-hosted";
+type RotationMode = "client" | "request" | "time";
 
 /**
  * Header that the platform edge itself sets from the TCP peer (and overwrites
@@ -61,7 +61,7 @@ export interface ClientIpConfig {
   readonly platform?: Platform;
 }
 
-export interface ProxyConfig extends ClientIpConfig {
+interface ProxyConfig extends ClientIpConfig {
   readonly platform: Platform;
   readonly rateLimitPerMinute: number;
   readonly hageziRotationSeconds: number;
@@ -128,9 +128,10 @@ function parseTrustedProxies(value: string | undefined): readonly string[] {
 }
 
 function detectPlatform(env: NodeJS.ProcessEnv, buildPlatform?: string): Platform {
-  // Next.js replaces direct `process.env.DOH_BUILD_PLATFORM` references at
-  // build time; it cannot replace access through the `env` parameter above.
-  // The fallback is supplied only when using the process environment itself.
+  // `buildPlatform` is the build-time-inlined value. loadConfig() passes it only
+  // when reading the real process environment, because Next.js replaces direct
+  // `process.env.DOH_BUILD_PLATFORM` references and cannot reach the `env`
+  // parameter. Any other env object is read through `env` directly.
   const platform = buildPlatform ?? env.DOH_BUILD_PLATFORM;
   return platform === "vercel" || platform === "netlify" ? platform : "self-hosted";
 }

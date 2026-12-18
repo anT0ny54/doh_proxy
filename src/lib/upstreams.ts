@@ -4,7 +4,7 @@ export interface FixedUpstream {
   readonly description: string;
 }
 
-export interface DoHUpstream extends FixedUpstream {
+interface DoHUpstream extends FixedUpstream {
   /** Derived from `endpoint`, so the two can never drift apart. */
   readonly hostname: string;
   readonly location: string;

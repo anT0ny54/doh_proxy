@@ -30,7 +30,7 @@ interface Bucket {
   previous: number;
 }
 
-export interface RateLimitResult {
+interface RateLimitResult {
   readonly limited: boolean;
   /** Whole seconds until a request would be allowed again (0 when not limited). */
   readonly retryAfterSeconds: number;

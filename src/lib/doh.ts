@@ -237,6 +237,14 @@ function normalizeUpstream(upstream: UpstreamInput): NormalizedDoHUpstream {
   return isNormalized(upstream) ? upstream : normalize(upstream.endpoint);
 }
 
+/**
+ * Normalizes a whole list without allocating when it already is (the HaGeZi and
+ * provider lists are normalized at load, so the common path returns them as is).
+ */
+function normalizeAll(upstreams: readonly UpstreamInput[]): readonly NormalizedDoHUpstream[] {
+  return upstreams.every(isNormalized) ? upstreams : upstreams.map(normalizeUpstream);
+}
+
 const NORMALIZED_HAGEZI_UPSTREAMS = HAGEZI_UPSTREAMS.map(normalizeUpstream);
 
 const ROTATED_HAGEZI_UPSTREAMS: readonly (readonly NormalizedDoHUpstream[])[] = NORMALIZED_HAGEZI_UPSTREAMS.map(
@@ -504,6 +512,17 @@ function cancelResponseBody(response: Response): void {
   if (response.body) void cancelBestEffort(response.body);
 }
 
+/**
+ * Discarding a response must also stop its fetch attempt. Stream cancellation
+ * is deliberately best-effort and may not settle, while the attempt deadline
+ * is cleared as soon as this branch continues; abort first so a stalled body
+ * cannot leave the underlying upstream request running without a deadline.
+ */
+function discardUpstreamResponse(response: Response, attempt: AbortController): void {
+  attempt.abort();
+  cancelResponseBody(response);
+}
+
 async function readResponseBody(response: Response): Promise<Uint8Array | null> {
   const contentLength = response.headers.get("content-length");
   if (contentLength !== null) {
@@ -576,31 +595,34 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 }
 
 /**
- * One upstream attempt. `signal` stays attached to the response body, so
- * reading the body is bounded by the same deadline. Client disconnects abort
- * the attempt immediately via `request.signal` (absent on the plain objects
- * some unit tests pass).
- *
- * The deadline is an AbortController + timer owned by the caller, NOT
- * AbortSignal.timeout(): a timeout signal referenced only through
- * AbortSignal.any() can be garbage-collected and then never fires (Node.js
- * holds composite sources weakly), which would silently disable the deadline.
+ * One upstream attempt. `signal` is the attempt's own AbortController signal:
+ * the deadline timer and a client disconnect both abort it, and it stays
+ * attached to the response body, so reading the body is bounded by the same
+ * deadline. The deadline is an AbortController + timer owned by the caller
+ * rather than AbortSignal.timeout(): the timer callback holds the controller,
+ * so the deadline cannot be garbage-collected before it fires.
  */
+// The header sets are constant per method. fetch() copies the headers it is
+// given, so one shared Headers object per method is safe to reuse across attempts.
+const GET_UPSTREAM_HEADERS = new Headers({ Accept: DNS_MESSAGE, "User-Agent": USER_AGENT });
+const POST_UPSTREAM_HEADERS = new Headers({
+  Accept: DNS_MESSAGE,
+  "User-Agent": USER_AGENT,
+  "Content-Type": DNS_MESSAGE,
+});
+
 function fetchUpstream(
-  request: NextRequest,
+  method: string,
   upstream: NormalizedDoHUpstream,
   dnsSearch: string | undefined,
   body: ArrayBuffer | undefined,
-  attemptSignal: AbortSignal,
+  signal: AbortSignal,
 ): Promise<Response> {
-  const headers = new Headers({ Accept: DNS_MESSAGE, "User-Agent": USER_AGENT });
-  if (body !== undefined) headers.set("Content-Type", DNS_MESSAGE);
-
   return fetch(dnsSearch === undefined ? upstream.href : upstream.getPrefix + dnsSearch, {
-    method: request.method,
-    headers,
+    method,
+    headers: body === undefined ? GET_UPSTREAM_HEADERS : POST_UPSTREAM_HEADERS,
     body,
-    signal: request.signal ? AbortSignal.any([attemptSignal, request.signal]) : attemptSignal,
+    signal,
     cache: "no-store",
     redirect: "error",
   });
@@ -735,12 +757,17 @@ async function proxyRequestInternal(
   let upstreams: readonly NormalizedDoHUpstream[];
   let probeAll = false;
   if (failover) {
-    const all = configured.map(normalizeUpstream);
-    const available = all.filter((upstream) => !isCircuitBreakerOpen(upstream.endpoint));
+    const all = normalizeAll(configured);
+    // With no breaker tracked at all (the healthy steady state) nothing needs filtering.
+    const available = state.circuitBreakers.size === 0
+      ? all
+      : all.filter((upstream) => !isCircuitBreakerOpen(upstream.endpoint));
     probeAll = available.length === 0;
     upstreams = probeAll ? all : available;
   } else {
-    upstreams = configured.slice(0, 1).map(normalizeUpstream);
+    // Provider routes pass exactly one upstream, so the common case reuses the
+    // caller's array instead of copying it on every request.
+    upstreams = normalizeAll(configured.length > 1 ? configured.slice(0, 1) : configured);
   }
 
   // Copy the POST body into a fresh ArrayBuffer once per request, and
@@ -775,8 +802,15 @@ async function proxyRequestInternal(
     // Kept active until the response body has been consumed (see fetchUpstream).
     const attempt = new AbortController();
     const timer = setTimeout(() => attempt.abort(), attemptTimeout);
+    // A client disconnect aborts the attempt. A listener, removed in `finally`,
+    // replaces AbortSignal.any(): that composite signal costs several microseconds
+    // per attempt and only ever forwarded this one event.
+    const clientSignal = request.signal;
+    const abortOnClientGone = () => attempt.abort();
+    if (clientSignal?.aborted) attempt.abort();
+    else clientSignal?.addEventListener("abort", abortOnClientGone, { once: true });
     try {
-      const result = await fetchUpstream(request, upstream, dnsSearch, postBody, attempt.signal);
+      const result = await fetchUpstream(request.method, upstream, dnsSearch, postBody, attempt.signal);
 
       // Only availability problems (timeouts, network errors, retryable
       // upstream statuses and non-DNS 200 answers) count toward the breaker.
@@ -784,7 +818,7 @@ async function proxyRequestInternal(
       // invalid bodies) must not let one caller take an upstream offline for
       // everybody.
       if (result.status !== 200) {
-        cancelResponseBody(result);
+        discardUpstreamResponse(result, attempt);
         if (RETRYABLE_UPSTREAM_STATUSES.has(result.status)) {
           if (failover) recordFailure(upstream.endpoint, probe);
           continue;
@@ -807,7 +841,7 @@ async function proxyRequestInternal(
       // as an availability failure.
       const contentType = mediaType(result.headers.get("content-type"));
       if (contentType !== DNS_MESSAGE) {
-        cancelResponseBody(result);
+        discardUpstreamResponse(result, attempt);
         if (failover) recordFailure(upstream.endpoint, probe);
         continue;
       }
@@ -816,7 +850,15 @@ async function proxyRequestInternal(
       // invalid body can be provoked by a crafted query, so it never counts
       // against the breaker.
       const responseBody = await readResponseBody(result);
-      if (responseBody === null || !isValidDnsResponse(responseBody, query.parsed)) {
+      if (responseBody === null) {
+        // Oversized or malformed-length bodies are rejected before they are
+        // fully consumed. A timed-out cancellation must not outlive the
+        // attempt's request deadline.
+        attempt.abort();
+        releaseProbe(upstream.endpoint, probe);
+        continue;
+      }
+      if (!isValidDnsResponse(responseBody, query.parsed)) {
         releaseProbe(upstream.endpoint, probe);
         continue;
       }
@@ -843,6 +885,7 @@ async function proxyRequestInternal(
       if (failover) recordFailure(upstream.endpoint, probe);
     } finally {
       clearTimeout(timer);
+      clientSignal?.removeEventListener("abort", abortOnClientGone);
     }
   }
 
@@ -865,9 +908,9 @@ export async function handleDoH(request: NextRequest, providerId: string): Promi
   return proxyRequest(request, options);
 }
 
+// Immutable like PROVIDER_OPTIONS: built once instead of on every request.
+const HAGEZI_OPTIONS: DoHOptions = { upstreams: getHageziUpstreams, failover: true };
+
 export async function handleHageziDoH(request: NextRequest): Promise<NextResponse> {
-  return proxyRequest(request, {
-    upstreams: getHageziUpstreams,
-    failover: true,
-  });
+  return proxyRequest(request, HAGEZI_OPTIONS);
 }
