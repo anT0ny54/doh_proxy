@@ -57,12 +57,12 @@ export default function proxy(request: NextRequest) {
     return new NextResponse(null, { status: 404 });
   }
 
-  // OPTIONS (CORS preflight) and HEAD (health checks) are answered with a 204
-  // before any upstream work, so they are not rate limited: browsers cannot
-  // read a non-2xx preflight answer, and a monitor sharing a NAT/edge address
-  // with real users must not consume their budget. The route never reads the
-  // client key for these methods, but a client-supplied copy is still removed
-  // so that the header is only ever set here.
+  // OPTIONS (CORS preflight) and HEAD (health checks) are not rate limited:
+  // browsers cannot read a non-2xx preflight answer, and a monitor sharing a
+  // NAT/edge address with real users must not consume their budget. They pass
+  // straight through to the route, which answers 204 without any upstream work.
+  // The route never reads the client key for these methods, but a client-supplied
+  // copy is still removed so that the header is only ever set here.
   if (request.method === "OPTIONS" || request.method === "HEAD") {
     if (!request.headers.has(CLIENT_KEY_HEADER)) return NextResponse.next();
     const headers = new Headers(request.headers);
