@@ -92,9 +92,9 @@ if (globalThis[FLAG] !== true) {
       return createServer.call(this, options, listener);
     }
     // An own property whose value is undefined would override the defaults during
-    // the spread, so undefined selects the default explicitly. Every other value,
-    // null included, is passed to Node unchanged and validated by Node as it would
-    // be without the preload.
+    // the spread, so undefined selects the default explicitly. A null options
+    // object follows Node's empty-options behavior; other non-object values are
+    // passed to Node unchanged so its native argument validation is preserved.
     const orDefault = (value, fallback) => (value === undefined ? fallback : value);
     const merged = {
       ...options,
