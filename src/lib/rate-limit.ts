@@ -19,6 +19,13 @@
  * the last observed timestamp, but it cannot undo a forward step: with a
  * wall-clock source such as `Date.now()`, a +1 h NTP step followed by a
  * correction would freeze every window for an hour.
+ *
+ * Worst case: the previous window's count decays only linearly, so a burst at
+ * the end of one window followed by traffic early in the next can admit up to
+ * 2 x limit - 1 requests within one rolling window (measured: 19 for a limit of
+ * 10, 199 for 100). A fixed window has the same 2 x limit worst case within a
+ * single millisecond; only an exact per-request log bounds a rolling window to
+ * `limit`. scripts/test-rate-limit.mjs pins this bound.
  */
 
 const WINDOW_SIZE_MS = 60_000;

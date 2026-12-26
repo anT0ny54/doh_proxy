@@ -594,14 +594,6 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-/**
- * One upstream attempt. `signal` is the attempt's own AbortController signal:
- * the deadline timer and a client disconnect both abort it, and it stays
- * attached to the response body, so reading the body is bounded by the same
- * deadline. The deadline is an AbortController + timer owned by the caller
- * rather than AbortSignal.timeout(): the timer callback holds the controller,
- * so the deadline cannot be garbage-collected before it fires.
- */
 // The header sets are constant per method. fetch() copies the headers it is
 // given, so one shared Headers object per method is safe to reuse across attempts.
 const GET_UPSTREAM_HEADERS = new Headers({ Accept: DNS_MESSAGE, "User-Agent": USER_AGENT });
@@ -611,6 +603,14 @@ const POST_UPSTREAM_HEADERS = new Headers({
   "Content-Type": DNS_MESSAGE,
 });
 
+/**
+ * One upstream attempt. `signal` is the attempt's own AbortController signal:
+ * the deadline timer and a client disconnect both abort it, and it stays
+ * attached to the response body, so reading the body is bounded by the same
+ * deadline. The deadline is an AbortController + timer owned by the caller
+ * rather than AbortSignal.timeout(): the timer callback holds the controller,
+ * so the deadline cannot be garbage-collected before it fires.
+ */
 function fetchUpstream(
   method: string,
   upstream: NormalizedDoHUpstream,
@@ -745,8 +745,10 @@ async function proxyRequestInternal(
     query = bodyResult;
   }
 
-  // The circuit breaker only matters when there is a next upstream to fail
-  // over to (failover); a single fixed upstream is always tried.
+  // `failover` (the default, used by the HaGeZi list) enables the circuit
+  // breaker, sequential failover and the probe limits below, even when only one
+  // upstream is configured. Provider routes (failover: false) keep no breaker
+  // state and always try their single fixed upstream.
   const failover = options.failover !== false;
   const configured = typeof options.upstreams === "function" ? options.upstreams(clientKey) : options.upstreams;
   // Drop upstreams whose breaker is open. When *all* of them are open, keep
