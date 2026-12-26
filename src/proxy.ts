@@ -3,7 +3,9 @@
  *
  * Budget: approximately RATE_LIMIT_PER_MINUTE requests (default 100) per
  * client over a rolling 60 seconds, using a weighted two-window counter in
- * BOTH trust modes:
+ * BOTH trust modes. It is an approximation: an adversarial burst pattern can
+ * admit just under twice the limit within one rolling window (see
+ * src/lib/rate-limit.ts):
  *
  * - TRUST_PROXY_HEADERS=1 (default): the client is identified by the trusted
  *   forwarding header (CLIENT_IP_HEADERS / TRUSTED_PROXY_HOPS; platform default
