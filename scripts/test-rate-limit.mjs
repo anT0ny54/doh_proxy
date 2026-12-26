@@ -81,3 +81,25 @@ test("clock rollback keeps the effective clock monotonic", () => {
   limiter.check("b", 1_000);
   assert.equal(limiter.size, 2);
 });
+
+test("worst case: a boundary burst plus the next window's admissions stays within 2 x limit - 1", () => {
+  // The previous window decays only linearly, so the approximation can exceed the
+  // limit inside one rolling window. The documented bound is 2 x limit - 1
+  // (measured 19 for a limit of 10 and 9 for a limit of 5 over 1 s windows).
+  for (const [limit, windowMs] of [[10, 60_000], [5, 1_000]]) {
+    const limiter = new RateLimiter(limit, windowMs, 100);
+    const admitted = [];
+    for (let i = 0; i < limit; i += 1) {
+      if (!limiter.check("a", windowMs - 1).limited) admitted.push(windowMs - 1);
+    }
+    for (let t = windowMs; t < 2 * windowMs; t += 1) {
+      if (!limiter.check("a", t).limited) admitted.push(t);
+    }
+    let most = 0;
+    for (const start of admitted) {
+      most = Math.max(most, admitted.filter((t) => t >= start && t < start + windowMs).length);
+    }
+    assert.ok(most <= 2 * limit - 1, `limit ${limit}: ${most} admitted in one rolling window`);
+    assert.ok(most > limit, `limit ${limit}: the documented worst case is reachable`);
+  }
+});

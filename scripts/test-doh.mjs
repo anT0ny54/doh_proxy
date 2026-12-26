@@ -1409,6 +1409,21 @@ try {
     assert.ok(statuses.every((status) => status === 502));
   });
 
+  await test("Non-failover routes contact only their first upstream, even when given several", async () => {
+    const seen = [];
+    globalThis.fetch = async (url) => {
+      seen.push(new URL(String(url)).hostname);
+      return new Response(null, { status: 503 });
+    };
+    const response = await doh.proxyRequest(getRequest(), {
+      upstreams: [{ endpoint: "https://single-a.test/dns-query" }, { endpoint: "https://single-b.test/dns-query" }],
+      timeoutMs: 1_000,
+      failover: false,
+    });
+    assert.equal(response.status, 502);
+    assert.deepEqual(seen, ["single-a.test"], "a route without failover must never move on to a second upstream");
+  });
+
   await test("Provider routes (no failover) keep no circuit-breaker state", async () => {
     let calls = 0;
     globalThis.fetch = async () => {

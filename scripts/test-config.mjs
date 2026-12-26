@@ -459,6 +459,7 @@ test("the preload preserves createServer overloads and event signatures while ti
       { requestTimeout: 100, connectionsCheckingInterval: 2000 },
       () => {},
     );
+    const nullOptions = http.createServer(null, () => {});
     let nullRejected = null;
     try {
       http.createServer({ requestTimeout: null }, () => {});
@@ -486,6 +487,7 @@ test("the preload preserves createServer overloads and event signatures while ti
       shortRequest: [shortRequest.requestTimeout, shortRequest.headersTimeout, shortRequest.connectionsCheckingInterval],
       shortHeaders: [shortHeaders.requestTimeout, shortHeaders.headersTimeout, shortHeaders.connectionsCheckingInterval],
       explicitInterval: [explicitInterval.requestTimeout, explicitInterval.connectionsCheckingInterval],
+      nullOptions: [nullOptions.requestTimeout, nullOptions.headersTimeout, nullOptions.listenerCount("request")],
       nullRejected,
       invalidOptions,
       conflictingTimeouts,
@@ -521,6 +523,7 @@ test("the preload preserves createServer overloads and event signatures while ti
     shortRequest: [100, 100, 100],
     shortHeaders: [10_000, 200, 200],
     explicitInterval: [100, 2_000],
+    nullOptions: [10_000, 5_000, 1],
     nullRejected: "ERR_INVALID_ARG_TYPE",
     invalidOptions: Array(6).fill("ERR_INVALID_ARG_TYPE"),
     conflictingTimeouts: "ERR_OUT_OF_RANGE",
