@@ -98,20 +98,24 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      # Same check as CI: build the image locally and send a real DoH query
-      # to it against the mock upstream before anything is published.
+      # Build once with both the local smoke-test tag and every registry tag.
+      # The exact image that passes the smoke test is then pushed below; it is
+      # never rebuilt between validation and publication.
       - name: Set up Node.js 22
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
 
-      - name: Build image for the smoke test
+      - name: Build image for smoke test and publication
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           load: true
           push: false
-          tags: doh-proxy:smoke
+          tags: |
+            doh-proxy:smoke
+            ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           pull: true
           build-args: |
             NEXT_PUBLIC_SITE_URL=${{ vars.NEXT_PUBLIC_SITE_URL || 'http://localhost:8367' }}
@@ -122,14 +126,21 @@ jobs:
       - name: Docker container smoke test
         run: node scripts/docker-smoke-test.mjs doh-proxy:smoke
 
-      - name: Build and publish Docker image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            NEXT_PUBLIC_SITE_URL=${{ vars.NEXT_PUBLIC_SITE_URL || 'http://localhost:8367' }}
-          cache-from: type=gha,scope=docker-publish
-          cache-to: type=gha,mode=max,scope=docker-publish
+      - name: Push smoke-tested Docker image tags
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          pushed=0
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            docker push "$tag"
+            pushed=1
+          done <<< "$IMAGE_TAGS"
+
+          if [[ "$pushed" -ne 1 ]]; then
+            echo "Docker metadata produced no image tags to push." >&2
+            exit 1
+          fi
